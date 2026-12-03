@@ -57,6 +57,7 @@ membership, and the tracked calibration files.
 | `port` | Stable `/dev/serial/by-id/...` path to the servo adapter |
 | `arm_id` | Calibration file name, also the LeRobot robot id (`follower`) |
 | `calibration_dir` | Repository calibration directory (`config/calibration`) |
+| `signs` | Joint direction signs for the 3D view; flip a joint's sign if the model moves opposite to the real arm |
 | `safety.overload_pct` | Load threshold for the safety monitor (default 80 %) |
 | `safety.overload_seconds` | Continuous overload before release (default 10 s) |
 | `safety.interval` | Monitor sample interval (default 0.5 s) |
@@ -194,8 +195,10 @@ Open **http://127.0.0.1:8765**.
   missing joint is shown offline. **Reconnect** rescans the bus.
 - **3D tab**: a three.js model of the arm. Drag the cyan target and a CCD
   inverse-kinematics solver poses the five body joints; **Live follow** jogs the
-  real arm as you drag, or press **Apply to arm** for a smooth move. **Sync to
-  arm** resets the model to the live pose. three.js is vendored locally under
+  real arm as you drag (slew-limited to ~45°/s), or press **Apply to arm** for a
+  smooth move. **Sync to arm** resets the model to the live pose. The target is
+  clamped to the arm's reachable sphere, so joints are never driven past the
+  mechanical limits. three.js is vendored locally under
   `scripts/vendor/three/`, so the 3D tab needs no internet at runtime.
 - **Hold / Release**: energize or make all available joints limp.
 

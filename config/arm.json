@@ -2,6 +2,13 @@
     "port": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B91029764-if00",
     "arm_id": "follower",
     "calibration_dir": "config/calibration",
+    "signs": {
+        "shoulder_pan": 1,
+        "shoulder_lift": -1,
+        "elbow_flex": -1,
+        "wrist_flex": -1,
+        "wrist_roll": 1
+    },
     "safety": {
         "overload_pct": 80.0,
         "overload_seconds": 10.0,

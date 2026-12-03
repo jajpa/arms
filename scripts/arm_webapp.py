@@ -30,6 +30,8 @@ DEV = CFG["port"]
 ARM_ID = CFG["arm_id"]
 CALIBRATION_DIR = CFG["calibration_dir"]
 PRESETS = CFG["presets"]
+DEFAULT_SIGNS = {"shoulder_pan": 1, "shoulder_lift": -1, "elbow_flex": -1, "wrist_flex": -1, "wrist_roll": 1}
+SIGNS_CFG = CFG.get("signs", DEFAULT_SIGNS)
 ENCODER_MAX = 4095
 HOST = "127.0.0.1"
 PORT = 8765
@@ -253,6 +255,7 @@ def get_state():
             "released": sorted(safety["released"]),
             "events": safety["events"][-5:],
         },
+        "signs": SIGNS_CFG,
     }
     if robot is None:
         st["error"] = "not connected"
@@ -810,6 +813,7 @@ async function pollState() {
       live,
       joints: joints.map(j => ({ name: j.name, lo: j.lo, hi: j.hi, unit: j.unit })),
       partial: !!s.partial,
+      signs: s.signs || {},
     };
 
     if (s.connected) {
@@ -1023,6 +1027,7 @@ try {
   function cyl(r, h, mat, x, y, z, ax) { const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 20), mat); m.position.set(x, y, z); if (ax) m.rotation[ax] = Math.PI / 2; return m; }
 
   const L = { shoulder: 0.06, upper: 0.116, fore: 0.135, wrist: 0.075, gripper: 0.055 };
+  const REACH = L.upper + L.fore + L.wrist + L.gripper;
 
   root = new THREE.Group(); scene.add(root);
   root.add(box(0.09, 0.012, 0.09, servoMat, 0, 0.006, 0));
@@ -1069,11 +1074,12 @@ try {
   function applyAngles() {
     const a = {};
     joints.forEach(j => { a[j.name] = j.deg; });
-    pan.rotation.y = a.shoulder_pan * SIGNS.shoulder_pan * D2R;
-    lift.rotation.x = a.shoulder_lift * SIGNS.shoulder_lift * D2R;
-    elbow.rotation.x = a.elbow_flex * SIGNS.elbow_flex * D2R;
-    wristFlex.rotation.x = a.wrist_flex * SIGNS.wrist_flex * D2R;
-    wristRoll.rotation.z = a.wrist_roll * SIGNS.wrist_roll * D2R;
+    const S = (window.arm && window.arm.signs) || SIGNS;
+    pan.rotation.y = a.shoulder_pan * (S.shoulder_pan != null ? S.shoulder_pan : 1) * D2R;
+    lift.rotation.x = a.shoulder_lift * (S.shoulder_lift != null ? S.shoulder_lift : -1) * D2R;
+    elbow.rotation.x = a.elbow_flex * (S.elbow_flex != null ? S.elbow_flex : -1) * D2R;
+    wristFlex.rotation.x = a.wrist_flex * (S.wrist_flex != null ? S.wrist_flex : -1) * D2R;
+    wristRoll.rotation.z = a.wrist_roll * (S.wrist_roll != null ? S.wrist_roll : 1) * D2R;
     root.updateMatrixWorld(true);
   }
 
@@ -1104,6 +1110,7 @@ try {
         let ang = pe.angleTo(pt);
         const cross = new THREE.Vector3().crossVectors(pe, pt);
         if (cross.dot(axis) < 0) ang = -ang;
+        ang = Math.max(-0.5, Math.min(0.5, ang));
         const lim = limits(j.name);
         j.deg = Math.max(lim[0], Math.min(lim[1], j.deg + ang * R2D));
         applyAngles();
@@ -1113,12 +1120,21 @@ try {
   }
 
   const jogLast = { t: 0 };
+  const prevDeg = {};
   function liveJog() {
     const now = performance.now();
     if (now - jogLast.t < 60) return;
+    const dt = Math.min(0.5, (now - jogLast.t) / 1000);
     jogLast.t = now;
+    const step = 45 * dt; // deg per tick, eases toward the solved pose
     const targets = {};
-    joints.forEach(j => { targets[j.name] = Math.round(j.deg * 100) / 100; });
+    joints.forEach(j => {
+      const liveVal = window.arm && window.arm.live ? window.arm.live[j.name] : null;
+      const prev = prevDeg[j.name] != null ? prevDeg[j.name] : (liveVal != null ? liveVal : j.deg);
+      const next = Math.max(prev - step, Math.min(prev + step, j.deg));
+      prevDeg[j.name] = next;
+      targets[j.name] = Math.round(next * 100) / 100;
+    });
     fetch('/api/jog', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ targets }) }).catch(() => {});
   }
 
@@ -1146,8 +1162,13 @@ try {
     setNDC(e); ray.setFromCamera(ndc, camera);
     plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()), target.position);
     if (ray.ray.intersectPlane(plane, dragPoint)) {
+      const base = pan.getWorldPosition(new THREE.Vector3());
+      const delta = dragPoint.clone().sub(base);
+      const d = delta.length();
+      if (d > REACH) { delta.multiplyScalar(REACH / d); dragPoint.copy(base).add(delta); }
       target.position.copy(dragPoint);
       solveIK(target.position);
+      statusEl.textContent = joints.map(j => Math.round(j.deg) + '°').join('  ');
       if ($('live3d').checked) liveJog();
     }
   });
@@ -1163,6 +1184,7 @@ try {
     statusEl.textContent = 'applied';
   });
   $('sync3d').addEventListener('click', () => { pinned = false; dragging = false; syncFromLive(); statusEl.textContent = 'synced'; });
+  $('live3d').addEventListener('change', () => { for (const k in prevDeg) delete prevDeg[k]; });
 
   let lastW = 0, lastH = 0;
   function fit() {
