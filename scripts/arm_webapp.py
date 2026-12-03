@@ -519,6 +519,15 @@ INDEX_HTML = r"""<!doctype html>
   .section-head { display: flex; align-items: baseline; gap: 10px; margin: 0 0 12px; }
   .section-head h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.01em; }
   .section-head .muted { color: var(--muted-foreground); font-size: 12px; }
+  .tabs { display: flex; gap: 4px; margin-bottom: 16px; border-bottom: 1px solid var(--border); }
+  .tabs button {
+    height: 34px; padding: 0 14px; border: none; border-bottom: 2px solid transparent;
+    border-radius: 0; background: transparent; color: var(--muted-foreground);
+    font-size: 13px; cursor: pointer;
+  }
+  .tabs button.active { color: var(--foreground); border-bottom-color: var(--foreground); }
+  #arm3d { width: 100%; height: 560px; display: block; border-radius: 8px; touch-action: none; background: #0e0e11; }
+  .tab-3d-toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
   .badge {
     display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 6px;
     font-size: 11px; font-weight: 500; line-height: 1.6;
@@ -552,6 +561,12 @@ INDEX_HTML = r"""<!doctype html>
     <button id="release" class="danger">Release</button>
   </header>
 
+  <div class="tabs">
+    <button class="tab active" data-tab="control">Control</button>
+    <button class="tab" data-tab="3d">3D</button>
+  </div>
+
+  <section id="tab-control">
   <div id="partial-banner" class="banner" style="display:none; border-color:rgba(248,113,113,.35); background:rgba(248,113,113,.06); color:var(--destructive)"></div>
   <div id="safety-banner" class="banner" style="display:none; border-color:rgba(248,113,113,.5); background:rgba(248,113,113,.08); color:var(--destructive)"></div>
 
@@ -594,6 +609,21 @@ INDEX_HTML = r"""<!doctype html>
       <div id="health-err" class="err"></div>
     </div>
   </div>
+  </section>
+
+  <section id="tab-3d" hidden>
+    <div class="card">
+      <div class="section-head"><h2>3D arm</h2><span class="muted">drag the cyan target to pose; three.js from CDN</span></div>
+      <div class="tab-3d-toolbar">
+        <label class="live-toggle"><input type="checkbox" id="live3d"> Live follow</label>
+        <button id="apply3d" class="primary">Apply to arm</button>
+        <button id="sync3d">Sync to arm</button>
+        <span class="lbl" id="ik-status" style="margin-left:auto">drag the target</span>
+      </div>
+      <div class="chart-wrap"><canvas id="arm3d" width="1000" height="560"></canvas></div>
+      <div id="arm3d-error" class="err"></div>
+    </div>
+  </section>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -775,6 +805,12 @@ async function pollState() {
       if (live[name] != null) setTarget(name, Math.round(live[name] * 100) / 100);
     });
 
+    window.arm = {
+      live,
+      joints: joints.map(j => ({ name: j.name, lo: j.lo, hi: j.hi, unit: j.unit })),
+      partial: !!s.partial,
+    };
+
     if (s.connected) {
       s.joints.forEach(j => {
         if (j.value == null) return;
@@ -914,9 +950,244 @@ function draw() {
   });
 }
 
+document.querySelectorAll(".tabs .tab").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tabs .tab").forEach(b => b.classList.toggle("active", b === btn));
+    $("tab-control").hidden = btn.dataset.tab !== "control";
+    $("tab-3d").hidden = btn.dataset.tab !== "3d";
+  });
+});
+
 setInterval(pollState, 150);
 setInterval(pollTelemetry, 1000);
 pollState();
+</script>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const $ = (id) => document.getElementById(id);
+const errBox = $('arm3d-error');
+const statusEl = $('ik-status');
+const D2R = Math.PI / 180, R2D = 180 / Math.PI;
+
+const BODY = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll'];
+const SIGNS = { shoulder_pan: 1, shoulder_lift: -1, elbow_flex: -1, wrist_flex: -1, wrist_roll: 1 };
+const FALLBACK = { shoulder_pan: [-110, 110], shoulder_lift: [-100, 100], elbow_flex: [-97, 97], wrist_flex: [-95, 95], wrist_roll: [-165, 165] };
+
+function limits(name) {
+  const arm = window.arm;
+  const j = arm && arm.joints && arm.joints.find(x => x.name === name);
+  return j ? [j.lo, j.hi] : FALLBACK[name];
+}
+
+let renderer, camera, controls, scene, root, pan, lift, elbow, wristFlex, wristRoll, gripper, jaw1, jaw2, endTip, target;
+const joints = [];
+
+try {
+  const canvas = $('arm3d');
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(canvas.width || 1000, canvas.height || 560, false);
+
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0e0e11);
+  camera = new THREE.PerspectiveCamera(50, (canvas.width || 1000) / (canvas.height || 560), 0.005, 5);
+  camera.position.set(0.8, 0.55, 0.8);
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.target.set(0, 0.0, 0);
+  controls.update();
+
+  scene.add(new THREE.AmbientLight(0xffffff, 0.75));
+  const key = new THREE.DirectionalLight(0xffffff, 1.1); key.position.set(1, 2, 1.2); scene.add(key);
+  const rim = new THREE.DirectionalLight(0xffffff, 0.35); rim.position.set(-1, 0.4, -0.8); scene.add(rim);
+
+  const grid = new THREE.GridHelper(0.6, 20, 0x27272a, 0x1c1c20);
+  grid.position.y = -0.004; scene.add(grid);
+
+  const linkMat = new THREE.MeshStandardMaterial({ color: 0xe4e4e7, roughness: 0.55, metalness: 0.1 });
+  const accentMat = new THREE.MeshStandardMaterial({ color: 0x22d3ee, roughness: 0.3, metalness: 0.1 });
+  const servoMat = new THREE.MeshStandardMaterial({ color: 0x3f3f46, roughness: 0.45, metalness: 0.4 });
+  const targetMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee });
+
+  function box(w, h, d, mat, x, y, z) { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat); m.position.set(x, y, z); return m; }
+  function cyl(r, h, mat, x, y, z, ax) { const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 20), mat); m.position.set(x, y, z); if (ax) m.rotation[ax] = Math.PI / 2; return m; }
+
+  const L = { shoulder: 0.06, upper: 0.116, fore: 0.135, wrist: 0.075, gripper: 0.055 };
+
+  root = new THREE.Group(); scene.add(root);
+  root.add(box(0.09, 0.012, 0.09, servoMat, 0, 0.006, 0));
+  root.add(box(0.05, 0.046, 0.05, linkMat, 0, 0.035, 0));
+
+  pan = new THREE.Group(); pan.position.set(0, L.shoulder, 0); root.add(pan);
+  pan.add(cyl(0.02, 0.03, servoMat, 0, -0.015, 0, 'x'));
+
+  lift = new THREE.Group(); pan.add(lift);
+  lift.add(box(0.028, 0.028, L.upper, linkMat, 0, 0, L.upper / 2));
+
+  elbow = new THREE.Group(); elbow.position.set(0, 0, L.upper); lift.add(elbow);
+  elbow.add(cyl(0.024, 0.034, servoMat, 0, 0, 0, 'x'));
+  elbow.add(box(0.026, 0.026, L.fore, linkMat, 0, 0, L.fore / 2));
+
+  wristFlex = new THREE.Group(); wristFlex.position.set(0, 0, L.fore); elbow.add(wristFlex);
+  wristFlex.add(box(0.022, 0.022, L.wrist, linkMat, 0, 0, L.wrist / 2));
+
+  wristRoll = new THREE.Group(); wristRoll.position.set(0, 0, L.wrist); wristFlex.add(wristRoll);
+  wristRoll.add(cyl(0.02, 0.02, servoMat, 0, 0, 0, 'z'));
+
+  gripper = new THREE.Group(); gripper.position.set(0, 0, L.gripper * 0.4); wristRoll.add(gripper);
+  jaw1 = box(0.012, 0.006, L.gripper, linkMat, 0, 0.008, L.gripper / 2); gripper.add(jaw1);
+  jaw2 = box(0.012, 0.006, L.gripper, linkMat, 0, -0.008, L.gripper / 2); gripper.add(jaw2);
+
+  endTip = new THREE.Group(); endTip.position.set(0, 0, L.gripper + 0.015); gripper.add(endTip);
+
+  target = new THREE.Mesh(new THREE.SphereGeometry(0.026, 28, 18), targetMat); scene.add(target);
+  target.renderOrder = 999;
+  target.material.depthTest = false;
+  window.arm3dTarget = target;
+  window.arm3dCam = camera;
+  window.arm3dRenderer = renderer;
+  target.add(new THREE.Mesh(new THREE.SphereGeometry(0.055, 16, 12), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0 })));
+
+  joints.push(
+    { name: 'shoulder_pan', group: pan, axis: new THREE.Vector3(0, 1, 0), deg: 0 },
+    { name: 'shoulder_lift', group: lift, axis: new THREE.Vector3(1, 0, 0), deg: 0 },
+    { name: 'elbow_flex', group: elbow, axis: new THREE.Vector3(1, 0, 0), deg: 0 },
+    { name: 'wrist_flex', group: wristFlex, axis: new THREE.Vector3(1, 0, 0), deg: 0 },
+    { name: 'wrist_roll', group: wristRoll, axis: new THREE.Vector3(0, 0, 1), deg: 0 },
+  );
+
+  function applyAngles() {
+    const a = {};
+    joints.forEach(j => { a[j.name] = j.deg; });
+    pan.rotation.y = a.shoulder_pan * SIGNS.shoulder_pan * D2R;
+    lift.rotation.x = a.shoulder_lift * SIGNS.shoulder_lift * D2R;
+    elbow.rotation.x = a.elbow_flex * SIGNS.elbow_flex * D2R;
+    wristFlex.rotation.x = a.wrist_flex * SIGNS.wrist_flex * D2R;
+    wristRoll.rotation.z = a.wrist_roll * SIGNS.wrist_roll * D2R;
+    root.updateMatrixWorld(true);
+  }
+
+  function syncFromLive() {
+    const arm = window.arm;
+    if (!arm) return;
+    joints.forEach(j => { const v = arm.live[j.name]; if (v != null) j.deg = v; });
+    const g = arm.live.gripper;
+    if (g != null) { const open = 0.004 + (g / 100) * 0.014; jaw1.position.y = open; jaw2.position.y = -open; }
+    applyAngles();
+    endTip.getWorldPosition(target.position);
+  }
+
+  function solveIK(t) {
+    const end = new THREE.Vector3();
+    for (let iter = 0; iter < 40; iter++) {
+      endTip.getWorldPosition(end);
+      if (end.distanceTo(t) < 1e-4) break;
+      for (let i = joints.length - 1; i >= 0; i--) {
+        const j = joints[i];
+        const jp = j.group.getWorldPosition(new THREE.Vector3());
+        const axis = j.axis.clone().transformDirection(j.group.matrixWorld).normalize();
+        const toEnd = end.clone().sub(jp);
+        const toTgt = t.clone().sub(jp);
+        const pe = toEnd.clone().addScaledVector(axis, -toEnd.dot(axis));
+        const pt = toTgt.clone().addScaledVector(axis, -toTgt.dot(axis));
+        if (pe.lengthSq() < 1e-9 || pt.lengthSq() < 1e-9) continue;
+        let ang = pe.angleTo(pt);
+        const cross = new THREE.Vector3().crossVectors(pe, pt);
+        if (cross.dot(axis) < 0) ang = -ang;
+        const lim = limits(j.name);
+        j.deg = Math.max(lim[0], Math.min(lim[1], j.deg + ang * R2D));
+        applyAngles();
+        endTip.getWorldPosition(end);
+      }
+    }
+  }
+
+  const jogLast = { t: 0 };
+  function liveJog() {
+    const now = performance.now();
+    if (now - jogLast.t < 60) return;
+    jogLast.t = now;
+    const targets = {};
+    joints.forEach(j => { targets[j.name] = Math.round(j.deg * 100) / 100; });
+    fetch('/api/jog', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ targets }) }).catch(() => {});
+  }
+
+  let dragging = false, pinned = false;
+  const ray = new THREE.Raycaster();
+  const ndc = new THREE.Vector2();
+  const plane = new THREE.Plane();
+  const dragPoint = new THREE.Vector3();
+
+  function setNDC(e) {
+    const r = canvas.getBoundingClientRect();
+    ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    setNDC(e); ray.setFromCamera(ndc, camera);
+    if (ray.intersectObject(target, true).length) {
+      dragging = true; controls.enabled = false;
+      canvas.setPointerCapture(e.pointerId);
+      statusEl.textContent = 'dragging target';
+    }
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    setNDC(e); ray.setFromCamera(ndc, camera);
+    plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()), target.position);
+    if (ray.ray.intersectPlane(plane, dragPoint)) {
+      target.position.copy(dragPoint);
+      solveIK(target.position);
+      if ($('live3d').checked) liveJog();
+    }
+  });
+  function endDrag() { if (dragging) { dragging = false; controls.enabled = true; statusEl.textContent = $('live3d').checked ? 'following' : 'pose ready'; if (!$('live3d').checked) pinned = true; } }
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+
+  $('apply3d').addEventListener('click', () => {
+    const targets = {};
+    joints.forEach(j => { targets[j.name] = Math.round(j.deg * 100) / 100; });
+    fetch('/api/go', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ targets, duration: 1.5 }) }).catch(() => {});
+    pinned = false;
+    statusEl.textContent = 'applied';
+  });
+  $('sync3d').addEventListener('click', () => { pinned = false; dragging = false; syncFromLive(); statusEl.textContent = 'synced'; });
+
+  let lastW = 0, lastH = 0;
+  function fit() {
+    const w = canvas.clientWidth || canvas.width || 1000;
+    const h = canvas.clientHeight || canvas.height || 560;
+    if (w !== lastW || h !== lastH) {
+      lastW = w; lastH = h;
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h; camera.updateProjectionMatrix();
+    }
+  }
+  window.addEventListener('resize', fit);
+
+  function tick() {
+    fit();
+    if (!dragging && !pinned) syncFromLive();
+    controls.update();
+    renderer.render(scene, camera);
+    requestAnimationFrame(tick);
+  }
+  tick();
+  window.arm3dReady = true;
+} catch (e) {
+  window.arm3dError = e.message;
+  errBox.textContent = '3D failed to load: ' + e.message;
+}
 </script>
 </body>
 </html>
@@ -981,25 +1252,30 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"error": err}, 503)
                     return
             if self.path == "/api/jog":
-                joint = data.get("joint")
-                if joint not in JOINTS:
-                    self._send_json({"error": "unknown joint"}, 400)
-                    return
-                if joint in safety["released"]:
-                    self._send_json({"error": f"{joint} is safety-released"}, 409)
-                    return
                 limits = get_limits()
-                if limits is None or joint not in limits:
-                    self._send_json({"error": f"{joint} is offline"}, 409)
+                if limits is None:
+                    self._send_json({"error": "arm offline"}, 409)
                     return
-                lo, hi = limits[joint]
-                value = max(lo, min(hi, float(data.get("value", 0))))
+                if "targets" in data and isinstance(data["targets"], dict):
+                    raw = data["targets"]
+                else:
+                    joint = data.get("joint")
+                    raw = {joint: data.get("value", 0)} if joint else {}
+                targets = {}
+                for joint, value in raw.items():
+                    if joint not in JOINTS or joint not in limits or joint in safety["released"]:
+                        continue
+                    lo, hi = limits[joint]
+                    targets[joint] = max(lo, min(hi, float(value)))
+                if not targets:
+                    self._send_json({"error": "no valid joint targets"}, 409)
+                    return
                 move_state["stop"] = True
                 with robot_lock:
                     if not torque_on:
                         enable_all(robot)
                         torque_on = True
-                    robot.send_action({f"{joint}.pos": value})
+                    robot.send_action({f"{j}.pos": v for j, v in targets.items()})
                 self._send_json({"ok": True})
                 return
             if self.path == "/api/go":

@@ -192,6 +192,11 @@ Open **http://127.0.0.1:8765**.
   **Clear safety**.
 - **Partial mode**: if a joint is missing, the five responders still work and the
   missing joint is shown offline. **Reconnect** rescans the bus.
+- **3D tab**: a three.js model of the arm. Drag the cyan target and a CCD
+  inverse-kinematics solver poses the five body joints; **Live follow** jogs the
+  real arm as you drag, or press **Apply to arm** for a smooth move. **Sync to
+  arm** resets the model to the live pose. The model loads three.js from a CDN,
+  so the 3D tab needs internet.
 - **Hold / Release**: energize or make all available joints limp.
 
 Only one process can hold the serial port. Stop the console before running the
