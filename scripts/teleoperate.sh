@@ -7,6 +7,8 @@ exec lerobot-teleoperate \
   --robot.type=so101_follower \
   --robot.port="$ROBOT_PORT" \
   --robot.id="${FOLLOWER_ID:-follower}" \
+  --robot.calibration_dir="$ARMS_ROOT/config/calibration" \
   --teleop.type=so101_leader \
   --teleop.port="$TELEOP_PORT" \
-  --teleop.id="${LEADER_ID:-leader}"
+  --teleop.id="${LEADER_ID:-leader}" \
+  --teleop.calibration_dir="$ARMS_ROOT/config/calibration"

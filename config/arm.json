@@ -1,0 +1,48 @@
+{
+    "port": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B91029764-if00",
+    "arm_id": "follower",
+    "calibration_dir": "config/calibration",
+    "safety": {
+        "overload_pct": 80.0,
+        "overload_seconds": 10.0,
+        "interval": 0.5
+    },
+    "presets": {
+        "Home": {
+            "shoulder_pan": 0, "shoulder_lift": 0, "elbow_flex": 0,
+            "wrist_flex": 0, "wrist_roll": 0, "gripper": 50
+        },
+        "Compact": {
+            "shoulder_pan": 0, "shoulder_lift": -25, "elbow_flex": 65,
+            "wrist_flex": -40, "wrist_roll": 0, "gripper": 80
+        },
+        "Extended": {
+            "shoulder_pan": 0, "shoulder_lift": 25, "elbow_flex": -55,
+            "wrist_flex": 20, "wrist_roll": 0, "gripper": 20
+        },
+        "Reach Left": {
+            "shoulder_pan": 50, "shoulder_lift": 10, "elbow_flex": -25,
+            "wrist_flex": 10, "wrist_roll": 0, "gripper": 50
+        },
+        "Reach Right": {
+            "shoulder_pan": -50, "shoulder_lift": 10, "elbow_flex": -25,
+            "wrist_flex": 10, "wrist_roll": 0, "gripper": 50
+        },
+        "Wave": {
+            "shoulder_pan": 0, "shoulder_lift": 20, "elbow_flex": -40,
+            "wrist_flex": 40, "wrist_roll": 60, "gripper": 100
+        },
+        "Inspect": {
+            "shoulder_pan": 0, "shoulder_lift": 0, "elbow_flex": 30,
+            "wrist_flex": 60, "wrist_roll": 90, "gripper": 50
+        },
+        "Gripper Open": {
+            "shoulder_pan": 0, "shoulder_lift": 0, "elbow_flex": 0,
+            "wrist_flex": 0, "wrist_roll": 0, "gripper": 100
+        },
+        "Gripper Closed": {
+            "shoulder_pan": 0, "shoulder_lift": 0, "elbow_flex": 0,
+            "wrist_flex": 0, "wrist_roll": 0, "gripper": 0
+        }
+    }
+}

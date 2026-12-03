@@ -26,5 +26,8 @@ else
 fi
 
 echo
-echo "calibration dir: $HF_LEROBOT_HOME/calibration"
+echo "repo config:      $ARMS_ROOT/config/arm.json"
+echo "repo calibration: $ARMS_ROOT/config/calibration"
+find "$ARMS_ROOT/config/calibration" -name '*.json' -printf '  %p\n' 2>/dev/null || true
+echo "HF cache calibration: $HF_LEROBOT_HOME/calibration"
 find "$HF_LEROBOT_HOME/calibration" -name '*.json' -printf '  %p\n' 2>/dev/null || true

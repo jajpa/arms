@@ -6,4 +6,5 @@ ARM_ID="${ARM_ID:-follower}"
 exec lerobot-setup-motors \
   --robot.type=so101_follower \
   --robot.port="$PORT" \
-  --robot.id="$ARM_ID"
+  --robot.id="$ARM_ID" \
+  --robot.calibration_dir="$ARMS_ROOT/config/calibration"

@@ -15,13 +15,18 @@ Units (STS3215 control table):
 
 import json
 import math
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from lerobot.motors import Motor, MotorNormMode, SerialMotorsBus
 
-DEV = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B91029764-if00"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from arm_config import load_config  # noqa: E402
+
+DEV = load_config()["port"]
 MOTOR_NAME = "shoulder_pan"
 MOTOR_ID = 1
 MODEL = "sts3215"

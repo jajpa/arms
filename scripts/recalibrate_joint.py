@@ -12,14 +12,17 @@ Run with serial access:
 
 import argparse
 import json
-import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
 
 from lerobot.motors import Motor, MotorCalibration, MotorNormMode, SerialMotorsBus
 
-DEV = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B91029764-if00"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from arm_config import load_config  # noqa: E402
+
+CFG = load_config()
+DEV = CFG["port"]
 ENCODER_MAX = 4095
 
 JOINTS = {
@@ -32,17 +35,16 @@ JOINTS = {
 }
 
 
-def calibration_path(arm_id):
-    home = os.environ.get("HF_LEROBOT_HOME", os.path.expanduser("~/.cache/huggingface/lerobot"))
-    return Path(home) / "calibration" / "robots" / "so_follower" / f"{arm_id}.json"
+def calibration_path(_arm_id=None):
+    return Path(CFG["calibration_file"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", default=DEV)
-    parser.add_argument("--id", default="follower")
+    parser.add_argument("--id", default=CFG["arm_id"])
     parser.add_argument("--joint", default="wrist_roll", choices=list(JOINTS))
-    parser.add_argument("--json", dest="json_path", help="calibration JSON (default: HF cache path)")
+    parser.add_argument("--json", dest="json_path", help="calibration JSON (default: config/calibration/<id>.json)")
     args = parser.parse_args()
 
     path = Path(args.json_path) if args.json_path else calibration_path(args.id)

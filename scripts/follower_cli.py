@@ -17,11 +17,17 @@ Examples:
 import argparse
 import sys
 import time
+from pathlib import Path
 
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
-DEFAULT_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B91029764-if00"
-DEFAULT_ID = "follower"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from arm_config import load_config  # noqa: E402
+
+CFG = load_config()
+DEFAULT_PORT = CFG["port"]
+DEFAULT_ID = CFG["arm_id"]
+CALIBRATION_DIR = CFG["calibration_dir"]
 
 BODY = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
 JOINTS = BODY + ["gripper"]
@@ -43,7 +49,9 @@ def parse_targets(pairs):
 
 class Arm:
     def __init__(self, port, arm_id):
-        self.robot = SO101Follower(SO101FollowerConfig(port=port, id=arm_id))
+        self.robot = SO101Follower(
+            SO101FollowerConfig(port=port, id=arm_id, calibration_dir=CALIBRATION_DIR)
+        )
         self.limits = self._limits_from_calibration()
         last = None
         for attempt in range(3):

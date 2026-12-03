@@ -13,6 +13,7 @@ Run (with serial access):
 
 import json
 import os
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,16 +22,21 @@ from pathlib import Path
 from lerobot.motors import Motor, MotorCalibration, MotorNormMode, SerialMotorsBus
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
-DEV = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B91029764-if00"
-ARM_ID = "follower"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from arm_config import load_config  # noqa: E402
+
+CFG = load_config()
+DEV = CFG["port"]
+ARM_ID = CFG["arm_id"]
+CALIBRATION_DIR = CFG["calibration_dir"]
+PRESETS = CFG["presets"]
 ENCODER_MAX = 4095
 HOST = "127.0.0.1"
 PORT = 8765
 
-# Safety monitor: release a single motor if it stays overloaded this long.
-OVERLOAD_PCT = 80.0       # |present_load| >= 80% of rated torque
-OVERLOAD_SECONDS = 10.0   # continuous overload before releasing
-SAFETY_INTERVAL = 0.5     # seconds between monitor samples
+OVERLOAD_PCT = float(CFG["safety"]["overload_pct"])
+OVERLOAD_SECONDS = float(CFG["safety"]["overload_seconds"])
+SAFETY_INTERVAL = float(CFG["safety"]["interval"])
 
 BODY = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
 JOINTS = BODY + ["gripper"]
@@ -43,48 +49,7 @@ JOINT_IDS = {
     "gripper": 6,
 }
 
-# Named poses. Body values are degrees around the calibrated mid-range; the
-# gripper is 0 (closed) .. 100 (open). All values are clamped server-side.
-# Signs follow the calibrated joint axes; flip a joint's sign here if your
-# assembly moves it the other way.
-PRESETS = {
-    "Home": {
-        "shoulder_pan": 0, "shoulder_lift": 0, "elbow_flex": 0,
-        "wrist_flex": 0, "wrist_roll": 0, "gripper": 50,
-    },
-    "Compact": {
-        "shoulder_pan": 0, "shoulder_lift": -25, "elbow_flex": 65,
-        "wrist_flex": -40, "wrist_roll": 0, "gripper": 80,
-    },
-    "Extended": {
-        "shoulder_pan": 0, "shoulder_lift": 25, "elbow_flex": -55,
-        "wrist_flex": 20, "wrist_roll": 0, "gripper": 20,
-    },
-    "Reach Left": {
-        "shoulder_pan": 50, "shoulder_lift": 10, "elbow_flex": -25,
-        "wrist_flex": 10, "wrist_roll": 0, "gripper": 50,
-    },
-    "Reach Right": {
-        "shoulder_pan": -50, "shoulder_lift": 10, "elbow_flex": -25,
-        "wrist_flex": 10, "wrist_roll": 0, "gripper": 50,
-    },
-    "Wave": {
-        "shoulder_pan": 0, "shoulder_lift": 20, "elbow_flex": -40,
-        "wrist_flex": 40, "wrist_roll": 60, "gripper": 100,
-    },
-    "Inspect": {
-        "shoulder_pan": 0, "shoulder_lift": 0, "elbow_flex": 30,
-        "wrist_flex": 60, "wrist_roll": 90, "gripper": 50,
-    },
-    "Gripper Open": {
-        "shoulder_pan": 0, "shoulder_lift": 0, "elbow_flex": 0,
-        "wrist_flex": 0, "wrist_roll": 0, "gripper": 100,
-    },
-    "Gripper Closed": {
-        "shoulder_pan": 0, "shoulder_lift": 0, "elbow_flex": 0,
-        "wrist_flex": 0, "wrist_roll": 0, "gripper": 0,
-    },
-}
+# Presets come from config/arm.json.
 
 robot = None
 robot_lock = threading.Lock()
@@ -123,9 +88,8 @@ def raw_from_normalized(joint, value, cal):
     return round(value * ENCODER_MAX / 360.0 + mid)
 
 
-def load_calibration(arm_id):
-    home = os.environ.get("HF_LEROBOT_HOME", os.path.expanduser("~/.cache/huggingface/lerobot"))
-    path = Path(home) / "calibration" / "robots" / "so_follower" / f"{arm_id}.json"
+def load_calibration(_arm_id=None):
+    path = Path(CFG["calibration_file"])
     data = json.loads(path.read_text())
     return {name: MotorCalibration(**data[name]) for name in JOINTS if name in data}
 
@@ -218,7 +182,9 @@ def connect():
                         robot.disconnect()
                     except Exception:
                         pass
-                robot = SO101Follower(SO101FollowerConfig(port=DEV, id=ARM_ID))
+                robot = SO101Follower(
+                    SO101FollowerConfig(port=DEV, id=ARM_ID, calibration_dir=CALIBRATION_DIR)
+                )
                 robot.connect(calibrate=False)
                 torque_on = True
                 return None

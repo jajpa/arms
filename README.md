@@ -1,33 +1,106 @@
-# arms — SO-101 motor setup & control
+# arms — SO-101 follower arm
 
-Feetech STS3215 bus servos on SO-101 follower/leader arms, driven by
-[LeRobot](https://huggingface.co/docs/lerobot/so101). Hardware lives in
-`~/projects/SO-ARM100`.
+Feetech STS3215 bus servos on an SO-101 follower arm, driven by
+[LeRobot](https://huggingface.co/docs/lerobot/so101). This repository keeps the
+machine-specific values in git so a clone carries the same port, arm id,
+calibration, named poses, and safety thresholds.
 
-Environment: Python 3.12 (uv-managed), package `lerobot[feetech]==0.7.0`
-(`requirements.txt`, exact transitive pins in `requirements.lock`).
+Current build: one follower arm, 12 V STS3215 servos, USB servo-bus adapter.
+Leader-arm scripts are included but optional.
 
-```bash
-source .venv/bin/activate     # or use the scripts/ wrappers
+## Repository layout
+
+```text
+config/
+  arm.json                     # port, arm id, safety limits, named poses
+  calibration/
+    follower.json              # per-joint homing offsets and ranges
+scripts/
+  _env.sh                      # venv + HF_LEROBOT_HOME
+  arm_config.py                # shared loader for config/arm.json
+  arm_webapp.py                # six-joint web console
+  servo_webapp.py              # single-motor bench dashboard
+  follower_cli.py              # terminal joint control
+  recalibrate_joint.py         # re-record one joint's range
+  setup-follower.sh            # flash motor IDs 1..6
+  calibrate-follower.sh        # record calibration into config/
+  teleoperate.sh               # leader → follower
+  setup-leader.sh              # leader motor IDs (optional)
+  calibrate-leader.sh          # leader calibration (optional)
+  find-port.sh                 # identify /dev/ttyACM* by unplug
+  check-env.sh                 # environment + config check
+  fix-permissions.sh           # dialout group helper
+requirements.txt               # lerobot[feetech]==0.7.0
+requirements.lock
 ```
 
-## Wiring before anything else
+## Clone and install
+
+```bash
+git clone <repo> arms
+cd arms
+uv venv --python 3.12
+uv pip install -r requirements.txt
+source .venv/bin/activate
+scripts/check-env.sh
+```
+
+`scripts/check-env.sh` reports the installed packages, serial ports, `dialout`
+membership, and the tracked calibration files.
+
+## Configuration
+
+### `config/arm.json`
+
+| Key | Meaning |
+|---|---|
+| `port` | Stable `/dev/serial/by-id/...` path to the servo adapter |
+| `arm_id` | Calibration file name, also the LeRobot robot id (`follower`) |
+| `calibration_dir` | Repository calibration directory (`config/calibration`) |
+| `safety.overload_pct` | Load threshold for the safety monitor (default 80 %) |
+| `safety.overload_seconds` | Continuous overload before release (default 10 s) |
+| `safety.interval` | Monitor sample interval (default 0.5 s) |
+| `presets` | Named poses: body degrees, gripper 0–100 |
+
+### `config/calibration/follower.json`
+
+Tracked in git. Each joint stores:
+
+```json
+"shoulder_pan": { "id": 1, "drive_mode": 0, "homing_offset": 402,
+                  "range_min": 765, "range_max": 3497 }
+```
+
+`range_min`/`range_max` are raw encoder positions; the tools clamp commands to
+them. The same values are written into each servo's EEPROM, but the JSON is the
+portable copy used by this repository and by LeRobot when the calibration
+directory is passed.
+
+A clone restores these values for the same physical arm. A different arm, or
+replaced motors, must be re-identified and re-calibrated; calibration is
+physical to the motors and horn positions.
+
+## Wiring and permissions
 
 | Piece | Requirement |
 |---|---|
-| Controller board | Waveshare bus servo adapter, **both jumpers on channel B (USB)** |
-| Power | 5 V DC jack for 7.4 V servos (12 V supply only for 12 V motors) |
-| USB | USB-C to the host; never power the servos from USB alone |
-| 3-pin cable | Board → one motor only while flashing IDs |
+| Controller board | Waveshare bus servo adapter, **both jumpers on B (USB)** |
+| Power | DC jack for the servos; only the correct voltage for the motors |
+| USB | USB-C to the host; USB alone cannot power the servos |
+| 3-pin cable | Board → one motor at a time while flashing IDs |
 
-Linux port permissions (once) — **not yet done on this machine**:
+Serial permissions (once):
 
 ```bash
-scripts/fix-permissions.sh      # sudo usermod -aG dialout $USER
+scripts/fix-permissions.sh      # sudo usermod -aG dialout "$USER"
 # log out and back in, then: id -nG | grep -o dialout
 ```
 
-Per-session stopgap: `sudo chmod 666 /dev/ttyACM*`.
+Per-session stopgap:
+
+```bash
+sudo chmod 666 /dev/ttyACM*
+```
 
 ## 1. Find the port
 
@@ -35,88 +108,200 @@ Per-session stopgap: `sudo chmod 666 /dev/ttyACM*`.
 scripts/find-port.sh
 ```
 
-Unplug/replug the board when prompted. Linux ports are `/dev/ttyACM*`; they can
-swap between arms, so identify both and stick to the mapping.
+Unplug/replug when prompted. Linux ports are `/dev/ttyACM*` and can swap, so use
+the `/dev/serial/by-id/...` path and put it in `config/arm.json`:
 
-## 2. Assign motor IDs (one motor on the bus at a time)
+```json
+"port": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B91029764-if00"
+```
 
-Motors ship at **ID 1, 1 Mbaud**. Two motors answering ID 1 brick the bus until
-one is disconnected. The wizard rewrites ID + baudrate into motor EEPROM — a
-one-time step per motor.
+## 2. Assign motor IDs (one motor at a time)
+
+Motors ship at ID 1. Only one motor may be on the bus per prompt.
 
 ```bash
-scripts/setup-follower.sh /dev/ttyACM0     # writes IDs 1..6
-scripts/setup-leader.sh   /dev/ttyACM1     # different gear ratios per joint
+scripts/setup-follower.sh /dev/ttyACM0
 ```
 
-The wizard prompts in reverse order — disconnect everything, then for each
-prompt connect only that motor to the board and press Enter:
+Prompts run in reverse order:
 
-```
+```text
 gripper(6) → wrist_roll(5) → wrist_flex(4) → elbow_flex(3) → shoulder_lift(2) → shoulder_pan(1)
 ```
 
-It prints `'<joint>' motor id set to <n>` per motor. Afterwards daisy-chain
-motor→motor and plug the `shoulder_pan` motor (ID 1) into the board.
+Connect only the prompted motor, press Enter, and confirm
+`'<joint>' motor id set to <n>`. Afterwards daisy-chain the arm and connect the
+`shoulder_pan` / ID 1 motor to the board.
 
-| Joint | ID | Follower gear | Leader gear |
-|---|:--:|:--:|:--:|
-| shoulder_pan | 1 | 1/345 C001 | 1/191 C044 |
-| shoulder_lift | 2 | 1/345 C001 | 1/345 C001 |
-| elbow_flex | 3 | 1/345 C001 | 1/191 C044 |
-| wrist_flex | 4 | 1/345 C001 | 1/147 C046 |
-| wrist_roll | 5 | 1/345 C001 | 1/147 C046 |
-| gripper | 6 | 1/345 C001 | 1/147 C046 |
-
-Follower: six identical C001 motors — any motor fits any joint.
-Leader: fit the right gear to the right joint **before** flashing IDs.
-
-```mermaid
-flowchart LR
-  PC[host] --USB--> B[controller board]
-  B --3-pin--> M1["shoulder_pan #1"] --> M2["shoulder_lift #2"] --> M3["elbow_flex #3"] --> M4["wrist_flex #4"] --> M5["wrist_roll #5"] --> M6["gripper #6"]
-```
-
-## 3. Calibrate (after assembly)
+Leader arm (optional):
 
 ```bash
-scripts/calibrate-follower.sh /dev/ttyACM0
-scripts/calibrate-leader.sh   /dev/ttyACM1
+scripts/setup-leader.sh /dev/ttyACM1
 ```
 
-Calibration JSON: `~/.cache/huggingface/lerobot/calibration/{robots,teleoperators}/`.
-Override the root with `HF_LEROBOT_HOME` if you want it inside the repo.
-
-## 4. Teleoperate
+## 3. Calibrate
 
 ```bash
-scripts/teleoperate.sh /dev/ttyACM0 /dev/ttyACM1
+scripts/calibrate-follower.sh /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B91029764-if00
 ```
+
+The script passes `--robot.calibration_dir="$ARMS_ROOT/config/calibration"`, so
+the result is saved to **`config/calibration/follower.json`** (commit it).
+
+Prompts:
+
+1. Move every joint to the middle of its range; press Enter.
+2. Move each recorded joint through its full mechanical range; press Enter.
+
+`wrist_roll` is treated as a full-turn joint by LeRobot's standard calibration.
+This repository currently records a real mechanical range for it instead
+(`7..3769`, ±165.4°). To restore that ranged calibration, use
+`scripts/recalibrate_joint.py --joint wrist_roll`; do not let the all-joint
+calibration overwrite it unless you intend to.
+
+If a calibration file already exists, `lerobot-calibrate` offers to write it to
+the motors (Enter) or run a new calibration (`c`). Writing the file is how a
+fresh set of motors receives the stored offsets and limits.
+
+### Recalibrate one joint
+
+```bash
+scripts/recalibrate_joint.py --joint wrist_roll
+```
+
+It re-records that joint only, writes its offset/limits to the servo, and
+updates `config/calibration/follower.json`. Back up the file first if needed.
+
+## 4. Web console
+
+```bash
+newgrp dialout          # or activate the venv in a login shell with dialout
+scripts/arm_webapp.py
+```
+
+Open **http://127.0.0.1:8765**.
+
+- **Live sliders**: dragging a slider moves that joint immediately (toggle off
+  for target-only + `Go`).
+- **Presets**: `Home`, `Compact`, `Extended`, `Reach Left/Right`, `Wave`,
+  `Inspect`, `Gripper Open/Closed` from `config/arm.json`.
+- **Servo health**: per-joint temperature, voltage, load, current, speed,
+  torque, moving, decoded status bits.
+- **Safety monitor**: if a joint stays at ≥ 80 % load (or a servo alarm) for
+  10 s, its torque is released and it is excluded from moves until
+  **Clear safety**.
+- **Partial mode**: if a joint is missing, the five responders still work and the
+  missing joint is shown offline. **Reconnect** rescans the bus.
+- **Hold / Release**: energize or make all available joints limp.
+
+Only one process can hold the serial port. Stop the console before running the
+CLI, calibration, or teleoperation in another terminal.
+
+`scripts/servo_webapp.py` is a separate single-motor bench dashboard (raw
+position, telemetry, step/repeat/sine/ramp tests). It also uses port 8765, so run
+it instead of the arm console.
+
+## 5. Command-line control
+
+```bash
+scripts/follower_cli.py state
+scripts/follower_cli.py move shoulder_pan=-20 elbow_flex=35 --duration 2
+scripts/follower_cli.py home
+scripts/follower_cli.py relax
+scripts/follower_cli.py limits
+scripts/follower_cli.py              # interactive console
+```
+
+Body joints are degrees around each joint's calibrated mid-range; the gripper
+is 0–100. Targets are clamped to `config/calibration/follower.json`.
+
+## 6. Teleoperation (optional leader)
+
+```bash
+scripts/calibrate-leader.sh /dev/serial/by-id/<leader-adapter>
+scripts/teleoperate.sh <follower-port> <leader-port>
+```
+
+Both scripts pass the repository calibration directory, so follower and leader
+calibrations are stored together under `config/calibration/`.
+
+## Safety monitor
+
+Configured in `config/arm.json`:
+
+```json
+"safety": { "overload_pct": 80.0, "overload_seconds": 10.0, "interval": 0.5 }
+```
+
+Each sample reads `present_load`, `servo_status`, and `torque_enable` for every
+available joint. A joint is released when `|load| ≥ 80 %` or a temperature /
+current / overload alarm bit is set continuously for 10 s.
+
+Release means **torque off on that joint only**; other joints stay energized. The
+released joint is excluded from `Hold`, `Move all`, presets, and live sliders
+until **Clear safety** is pressed. The action is deliberately limp rather than a
+commanded home move: commanding a stalled joint can increase the load.
+
+## Updating
+
+```bash
+git pull
+```
+
+- **Same arm and adapter**: the tracked `config/arm.json` and
+  `config/calibration/follower.json` restore the working setup. Nothing else is
+  needed.
+- **Adapter replaced**: run `scripts/find-port.sh` and update `port` in
+  `config/arm.json`.
+- **Motor replaced / re-identified**: flash the ID, then recalibrate that joint
+  with `scripts/recalibrate_joint.py --joint <name>` and commit the JSON change.
+- **Whole arm recalibrated**: run `scripts/calibrate-follower.sh`; it writes to
+  `config/calibration/follower.json`. Commit the result.
+- **Poses or safety thresholds changed**: edit `config/arm.json`; restart the web
+  console to pick it up.
+- **Dependencies changed**: re-run `uv pip install -r requirements.txt`.
+
+Commit calibration and config changes so the next clone carries them:
+
+```bash
+git add config/ && git commit -m "chore: update arm calibration"
+```
+
+Local timestamped backups under `.calibration/` are ignored by git.
+
+## Troubleshooting
+
+- **`dialout: NOT a member`**: run `scripts/fix-permissions.sh`, then log out and
+  back in.
+- **Port changed after replug**: use the by-id path; update `config/arm.json` if
+  the adapter itself changed.
+- **One joint missing**: the console enters partial mode and keeps the other
+  joints. Reconnect the joint, then press **Reconnect**.
+- **Bus silent (no servos answer at any baud)**: check 12 V power and board/servo
+  LEDs, both jumpers on B, reseat the 3-pin cables, power-cycle the 12 V supply,
+  replug USB. Test a known-good motor alone to separate a dead servo from a dead
+  adapter/cable.
+- **Hot or overloaded joint**: the safety monitor releases it after 10 s. Let it
+  cool, find the mechanical cause, then **Clear safety** and re-energize.
+- **Wrist range looks short**: this arm records a real mechanical range for
+  `wrist_roll`; use `scripts/recalibrate_joint.py --joint wrist_roll` rather than
+  the full calibration if you want to keep that behavior.
+- **Torque left on**: press **Release** in the console, or
+  `scripts/follower_cli.py relax`.
 
 ## Scripts
 
 | Script | Purpose |
 |---|---|
-| `scripts/find-port.sh` | `lerobot-find-port`, per arm |
-| `scripts/setup-follower.sh [port]` | flash follower IDs 1..6 |
-| `scripts/setup-leader.sh [port]` | flash leader IDs 1..6 |
-| `scripts/calibrate-follower.sh [port]` | follower calibration |
-| `scripts/calibrate-leader.sh [port]` | leader calibration |
-| `scripts/teleoperate.sh [robot-port] [teleop-port]` | leader drives follower |
-| `scripts/check-env.sh` | python, package, ports, dialout group |
-| `scripts/fix-permissions.sh` | add user to `dialout` (sudo) |
-
-## Troubleshooting
-
-- **Motor not found in wizard**: 3-pin not fully seated, or DC power unplugged.
-  LeRobot 0.7 scans every ID and several baudrates, so a pre-flashed or pre-owned
-  motor is re-IDed fine — it just has to be alone on the bus.
-- **Two motors on the bus during setup**: the scan sees both and picks one; only
-  one may be connected. It also aborts if the model number it finds differs from
-  the joint's expected model.
-- **Port vanished**: reseat USB-C, check `dmesg | tail`; on Linux grant
-  `/dev/ttyACM*` access via the `dialout` group.
-- **Joints move the wrong way / hit limits after calibration**: motor horns were
-  installed at the wrong angle, not an ID problem.
-- **Debugging outside LeRobot**: Feetech Windows tool, or FT_SCServo_Debug_Qt on
-  Ubuntu.
+| `scripts/find-port.sh` | Identify the adapter port |
+| `scripts/setup-follower.sh [port]` | Flash follower IDs 1..6 |
+| `scripts/setup-leader.sh [port]` | Flash leader IDs 1..6 |
+| `scripts/calibrate-follower.sh [port]` | Calibrate follower into `config/calibration/` |
+| `scripts/calibrate-leader.sh [port]` | Calibrate leader into `config/calibration/` |
+| `scripts/teleoperate.sh [robot-port] [teleop-port]` | Leader drives follower |
+| `scripts/recalibrate_joint.py --joint <name>` | Re-record one joint's range |
+| `scripts/arm_webapp.py` | Six-joint web console |
+| `scripts/servo_webapp.py` | Single-motor bench dashboard |
+| `scripts/follower_cli.py` | Terminal control |
+| `scripts/check-env.sh` | Environment, ports, config, calibration |
+| `scripts/fix-permissions.sh` | Add user to `dialout` |

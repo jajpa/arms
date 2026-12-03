@@ -6,4 +6,5 @@ ARM_ID="${ARM_ID:-leader}"
 exec lerobot-setup-motors \
   --teleop.type=so101_leader \
   --teleop.port="$PORT" \
-  --teleop.id="$ARM_ID"
+  --teleop.id="$ARM_ID" \
+  --teleop.calibration_dir="$ARMS_ROOT/config/calibration"
