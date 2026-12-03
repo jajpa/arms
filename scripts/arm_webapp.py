@@ -1028,6 +1028,7 @@ try {
 
   const L = { shoulder: 0.06, upper: 0.116, fore: 0.135, wrist: 0.075, gripper: 0.055 };
   const REACH = L.upper + L.fore + L.wrist + L.gripper;
+  const MIN_REACH = 0.04;
 
   root = new THREE.Group(); scene.add(root);
   root.add(box(0.09, 0.012, 0.09, servoMat, 0, 0.006, 0));
@@ -1053,7 +1054,7 @@ try {
   jaw1 = box(0.012, 0.006, L.gripper, linkMat, 0, 0.008, L.gripper / 2); gripper.add(jaw1);
   jaw2 = box(0.012, 0.006, L.gripper, linkMat, 0, -0.008, L.gripper / 2); gripper.add(jaw2);
 
-  endTip = new THREE.Group(); endTip.position.set(0, 0, L.gripper + 0.015); gripper.add(endTip);
+  endTip = new THREE.Group(); endTip.position.set(0, 0, L.gripper); gripper.add(endTip);
 
   target = new THREE.Mesh(new THREE.SphereGeometry(0.026, 28, 18), targetMat); scene.add(target);
   target.renderOrder = 999;
@@ -1164,11 +1165,22 @@ try {
     if (ray.ray.intersectPlane(plane, dragPoint)) {
       const base = pan.getWorldPosition(new THREE.Vector3());
       const delta = dragPoint.clone().sub(base);
-      const d = delta.length();
-      if (d > REACH) { delta.multiplyScalar(REACH / d); dragPoint.copy(base).add(delta); }
+      let d = delta.length();
+      if (d > REACH) { delta.multiplyScalar(REACH / d); d = REACH; }
+      if (d < MIN_REACH) {
+        if (d < 1e-6) { delta.set(0, 0, MIN_REACH); }
+        else { delta.multiplyScalar(MIN_REACH / d); }
+      }
+      dragPoint.copy(base).add(delta);
       target.position.copy(dragPoint);
       solveIK(target.position);
-      statusEl.textContent = joints.map(j => Math.round(j.deg) + '°').join('  ');
+      const tip = endTip.getWorldPosition(new THREE.Vector3());
+      if (tip.distanceTo(target.position) > 0.025) {
+        target.position.copy(tip);
+        statusEl.textContent = 'reach limit';
+      } else {
+        statusEl.textContent = joints.map(j => Math.round(j.deg) + '°').join('  ');
+      }
       if ($('live3d').checked) liveJog();
     }
   });
