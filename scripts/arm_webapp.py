@@ -41,6 +41,16 @@ OVERLOAD_PCT = float(CFG["safety"]["overload_pct"])
 OVERLOAD_SECONDS = float(CFG["safety"]["overload_seconds"])
 SAFETY_INTERVAL = float(CFG["safety"]["interval"])
 
+COLLISION = CFG["safety"].get("collision", {})
+COLLISION_ENABLED = bool(COLLISION.get("enabled", True))
+COLLISION_LOAD_PCT = float(COLLISION.get("load_pct", 35.0))
+COLLISION_LOAD_DELTA_PCT = float(COLLISION.get("load_delta_pct", 20.0))
+COLLISION_SAMPLES = max(1, int(COLLISION.get("samples", 3)))
+COLLISION_INTERVAL = float(COLLISION.get("interval", 0.05))
+COLLISION_ACTIVE_SECONDS = float(COLLISION.get("active_seconds", 0.3))
+COLLISION_BACKOFF_DEG = float(COLLISION.get("backoff_deg", 2.0))
+COLLISION_GRIPPER = bool(COLLISION.get("gripper", False))
+
 BODY = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
 JOINTS = BODY + ["gripper"]
 JOINT_IDS = {
@@ -62,6 +72,13 @@ move_thread = None
 
 safety = {"released": {}, "events": []}
 overload_since = {}
+
+# Contact guard: a joint that stalls against an obstacle while pushing is
+# frozen at the contact point and can only move away until cleared.
+collision_state = {"blocked": {}, "events": []}
+collision_streak = {}  # joint -> {"count": int, "load_pct": float}
+load_baseline = {}  # joint -> free-motion load % (EWMA), contact adds on top
+last_cmd = {}  # joint -> monotonic timestamp of the last position command
 
 
 def limits_from_calibration(cal, available=JOINTS):
@@ -89,6 +106,15 @@ def raw_from_normalized(joint, value, cal):
         return round(c.range_min + value / 100.0 * (c.range_max - c.range_min))
     mid = (c.range_min + c.range_max) / 2.0
     return round(value * ENCODER_MAX / 360.0 + mid)
+
+
+def normalized_from_raw(joint, raw, cal):
+    c = cal[joint]
+    if joint == "gripper":
+        span = c.range_max - c.range_min
+        return (raw - c.range_min) / span * 100.0 if span else 0.0
+    mid = (c.range_min + c.range_max) / 2.0
+    return (raw - mid) * 360.0 / ENCODER_MAX
 
 
 def load_calibration(_arm_id=None):
@@ -255,6 +281,14 @@ def get_state():
             "released": sorted(safety["released"]),
             "events": safety["events"][-5:],
         },
+        "contact": {
+            "enabled": COLLISION_ENABLED,
+            "load_pct": COLLISION_LOAD_PCT,
+            "load_delta_pct": COLLISION_LOAD_DELTA_PCT,
+            "blocked": sorted(collision_state["blocked"]),
+            "baselines": {j: round(v, 1) for j, v in load_baseline.items()},
+            "events": collision_state["events"][-5:],
+        },
         "signs": SIGNS_CFG,
     }
     if robot is None:
@@ -348,6 +382,9 @@ def _move(targets, duration):
                 break
             a = i / steps
             action = {f"{j}.pos": start[j] + (targets[j] - start[j]) * a for j in targets}
+            stamp = time.monotonic()
+            for joint in targets:
+                last_cmd[joint] = stamp
             with robot_lock:
                 robot.send_action(action)
             time.sleep(1.0 / 50.0)
@@ -365,7 +402,7 @@ def start_move(targets, duration):
     if limits is None:
         return False
     targets = {j: v for j, v in targets.items() if j in limits and j not in safety["released"]}
-    targets = {j: clamp(j, v, limits) for j, v in targets.items()}
+    targets = {j: collision_clamp(j, clamp(j, v, limits)) for j, v in targets.items()}
     move_thread = threading.Thread(target=_move, args=(targets, float(duration)), daemon=True)
     move_thread.start()
     return True
@@ -379,6 +416,135 @@ def clear_safety():
     safety["released"].clear()
     safety["events"].clear()
     overload_since.clear()
+    clear_collision()
+
+
+def clear_collision():
+    collision_state["blocked"].clear()
+    collision_state["events"].clear()
+    collision_streak.clear()
+    load_baseline.clear()
+
+
+def collision_clamp(joint, value):
+    """Block travel further into a contacted direction; reverse is always free."""
+    block = collision_state["blocked"].get(joint)
+    if block is None:
+        return value
+    limit = block["limit_deg"]
+    if block["direction"] > 0:
+        return min(float(value), limit)
+    return max(float(value), limit)
+
+
+def _block_joint(r, joint, present_raw, direction, load_pct, error_deg):
+    """Retreat off the contact and forbid the contacted direction."""
+    cal = getattr(r.bus, "calibration", None) or {}
+    margin_raw = round(COLLISION_BACKOFF_DEG * ENCODER_MAX / 360.0)
+    goal_raw = int(present_raw) - direction * margin_raw
+    try:
+        with robot_lock:
+            r.bus.write("goal_position", joint, goal_raw, normalize=False)
+    except Exception as e:  # noqa: BLE001
+        print(f"[contact] failed to hold {joint}: {e}", flush=True)
+    limit_deg = normalized_from_raw(joint, goal_raw, cal) if cal else 0.0
+    now = time.time()
+    event = {
+        "joint": joint,
+        "direction": "increase" if direction > 0 else "decrease",
+        "load_pct": round(load_pct, 1),
+        "baseline_pct": round(load_baseline.get(joint, 0.0), 1),
+        "error_deg": round(error_deg, 1),
+        "backoff_deg": COLLISION_BACKOFF_DEG,
+        "at": time.strftime("%H:%M:%S"),
+    }
+    collision_state["blocked"][joint] = {
+        **event,
+        "direction": direction,
+        "limit_deg": limit_deg,
+    }
+    collision_state["events"].append(event)
+    collision_state["events"] = collision_state["events"][-20:]
+    collision_streak.pop(joint, None)
+    load_baseline.pop(joint, None)
+    move_state["stop"] = True  # a blocked joint invalidates the rest of the path
+    print(f"[contact] {joint}: {event}", flush=True)
+
+
+def load_contact(load_pct, baseline):
+    """Load-only contact test: absolute floor plus learned free-motion baseline."""
+    if baseline is None:
+        return False
+    return load_pct >= COLLISION_LOAD_PCT and load_pct >= baseline + COLLISION_LOAD_DELTA_PCT
+
+
+def collision_check():
+    """One load sample across the joints currently being commanded."""
+    r = robot
+    now = time.monotonic()
+    if r is None or not getattr(r, "is_connected", False):
+        return
+    active = [
+        j
+        for j in _available(r)
+        if j not in safety["released"]
+        if j not in collision_state["blocked"]
+        if COLLISION_GRIPPER or j != "gripper"
+        if now - last_cmd.get(j, 0.0) <= COLLISION_ACTIVE_SECONDS
+    ]
+    for j in list(collision_streak):
+        if j not in active:
+            collision_streak.pop(j, None)
+    if not active:
+        return
+    with robot_lock:
+        pos = r.bus.sync_read("present_position", active, normalize=False)
+        goal = r.bus.sync_read("goal_position", active, normalize=False)
+        loads = r.bus.sync_read("present_load", active, normalize=False)
+    for joint in active:
+        if pos.get(joint) is None or goal.get(joint) is None:
+            continue
+        delta = int(goal[joint]) - int(pos[joint])
+        error_deg = abs(delta) * 360.0 / ENCODER_MAX
+        load_pct = abs(int(loads.get(joint) or 0)) / 10.0
+        base = load_baseline.get(joint)
+        if base is None:
+            # First sample only seeds the free-motion baseline; never judge it.
+            load_baseline[joint] = load_pct
+            collision_streak.pop(joint, None)
+            continue
+        pushing = load_contact(load_pct, base)
+        if not pushing:
+            collision_streak.pop(joint, None)
+            # Learn free-motion gravity/friction load; contact never trains it.
+            load_baseline[joint] = (
+                load_pct if base is None else 0.8 * base + 0.2 * load_pct
+            )
+            continue
+        prev = collision_streak.get(joint)
+        count = 1 if prev is None else prev["count"] + 1
+        collision_streak[joint] = {"count": count, "load_pct": load_pct}
+        if count >= COLLISION_SAMPLES:
+            _block_joint(r, joint, pos[joint], 1 if delta > 0 else -1, load_pct, error_deg)
+
+
+def collision_loop():
+    """Detect contact from servo load while a joint is being commanded.
+
+    Each joint learns the load it carries while moving freely. Contact is a load
+    above the absolute `load_pct` floor *and* `load_delta_pct` above that learned
+    baseline for `samples` consecutive reads. On contact the joint's goal is set
+    to its present position (torque stays on, so the arm does not drop) and
+    travel further into the contacted direction is refused until cleared. The
+    direction comes from the commanded error, the trigger is load only.
+    """
+    while True:
+        try:
+            if COLLISION_ENABLED:
+                collision_check()
+        except Exception as e:  # noqa: BLE001
+            print(f"[contact] monitor error: {type(e).__name__}: {e}", flush=True)
+        time.sleep(COLLISION_INTERVAL)
 
 
 def safety_loop():
@@ -573,8 +739,9 @@ INDEX_HTML = r"""<!doctype html>
   <section id="tab-control">
   <div id="partial-banner" class="banner" style="display:none; border-color:rgba(248,113,113,.35); background:rgba(248,113,113,.06); color:var(--destructive)"></div>
   <div id="safety-banner" class="banner" style="display:none; border-color:rgba(248,113,113,.5); background:rgba(248,113,113,.08); color:var(--destructive)"></div>
+  <div id="contact-banner" class="banner" style="display:none; border-color:rgba(245,158,11,.5); background:rgba(245,158,11,.08); color:#fbbf24"></div>
 
-  <div class="banner">The arm holds its pose while torque is on. Before moving, ensure the workspace is clear and the arm can travel without obstruction. <b>Release</b> makes all joints limp. Sliders set <b>targets</b>; the large joint value is the <b>live</b> position.</div>
+  <div class="banner">The arm holds its pose while torque is on. Before moving, ensure the workspace is clear and the arm can travel without obstruction. <b>Release</b> makes all joints limp. Sliders set <b>targets</b>; the large joint value is the <b>live</b> position. If a servo's load spikes above its free-motion level while moving, that joint stops at contact and refuses to push further in that direction.</div>
 
   <div class="section">
     <div class="section-head"><h2>Control</h2><span class="muted">targets, presets, and per-joint moves</span></div>
@@ -586,6 +753,7 @@ INDEX_HTML = r"""<!doctype html>
       <button id="sync">Sync to current</button>
       <button id="stop" class="danger">Stop motion</button>
       <button id="clear-safety">Clear safety</button>
+      <button id="clear-contact">Clear contact</button>
       <span class="lbl" id="move-status" style="margin-left:auto">idle</span>
     </div>
     <div class="presets" id="presets"></div>
@@ -643,6 +811,7 @@ const jogTimers = {}, jogLast = {}, jogPending = {};
 let presets = {};
 let missingJoints = [];
 let releasedJoints = [];
+let blockedJoints = [];
 
 function unitFor(j) { return j.name === "gripper" ? "%" : "deg"; }
 
@@ -765,6 +934,7 @@ $("sync").addEventListener("click", syncTargets);
 $("stop").addEventListener("click", () => post("/api/stop"));
 $("reconnect").addEventListener("click", () => post("/api/connect", {}));
 $("clear-safety").addEventListener("click", () => post("/api/safety/clear", {}));
+$("clear-contact").addEventListener("click", () => post("/api/contact/clear", {}));
 $("hold").addEventListener("click", () => post("/api/hold"));
 $("release").addEventListener("click", () => post("/api/relax"));
 
@@ -806,6 +976,21 @@ async function pollState() {
       sb.style.display = "none";
     }
     releasedJoints.forEach(name => {
+      if (live[name] != null) setTarget(name, Math.round(live[name] * 100) / 100);
+    });
+
+    const contact = s.contact || {};
+    blockedJoints = contact.blocked || [];
+    const contactEvents = contact.events || [];
+    const cb = $("contact-banner");
+    if (contactEvents.length) {
+      const ev = contactEvents[contactEvents.length - 1];
+      cb.style.display = "block";
+      cb.textContent = `Contact: ${ev.joint} load hit ${ev.load_pct}% (free-motion ${ev.baseline_pct}%) moving ${ev.direction} at ${ev.at} — held at contact, travel ${ev.direction} is blocked until Clear contact.`;
+    } else {
+      cb.style.display = "none";
+    }
+    blockedJoints.forEach(name => {
       if (live[name] != null) setTarget(name, Math.round(live[name] * 100) / 100);
     });
 
@@ -865,6 +1050,7 @@ function renderHealthSummary(rows) {
     healthCard("Torque on", rows.length ? `${torque} / ${rows.length}` : "—", rows.length && torque ? "ok" : ""),
     healthCard("Offline joints", missingJoints.length ? `${missingJoints.length}` : "0", missingJoints.length ? "bad" : "ok"),
     healthCard("Safety releases", releasedJoints.length ? `${releasedJoints.length}` : "0", releasedJoints.length ? "bad" : "ok"),
+    healthCard("Contacts", blockedJoints.length ? `${blockedJoints.length}` : "0", blockedJoints.length ? "warn" : "ok"),
   ].join("");
 }
 
@@ -892,7 +1078,7 @@ async function pollTelemetry() {
       body.insertAdjacentHTML("beforeend", `<tr>
         <td>${j.name}</td>
         <td>${j.id}</td>
-        <td>${releasedJoints.includes(j.name) ? '<span class="badge bad">released</span>' : statusBadge(d.status)}</td>
+        <td>${blockedJoints.includes(j.name) ? '<span class="badge warn">contact</span>' : releasedJoints.includes(j.name) ? '<span class="badge bad">released</span>' : statusBadge(d.status)}</td>
         <td>${tempBadge(d.temperature)}</td>
         <td>${voltBadge(d.voltage)}</td>
         <td>${fmt(d.load_pct, 0)} %</td>
@@ -1289,6 +1475,10 @@ class Handler(BaseHTTPRequestHandler):
                 clear_safety()
                 self._send_json(get_state())
                 return
+            if self.path == "/api/contact/clear":
+                clear_collision()
+                self._send_json(get_state())
+                return
             if self.path == "/api/connect":
                 err = reconnect()
                 st = get_state()
@@ -1316,7 +1506,7 @@ class Handler(BaseHTTPRequestHandler):
                     if joint not in JOINTS or joint not in limits or joint in safety["released"]:
                         continue
                     lo, hi = limits[joint]
-                    targets[joint] = max(lo, min(hi, float(value)))
+                    targets[joint] = collision_clamp(joint, max(lo, min(hi, float(value))))
                 if not targets:
                     self._send_json({"error": "no valid joint targets"}, 409)
                     return
@@ -1326,6 +1516,9 @@ class Handler(BaseHTTPRequestHandler):
                         enable_all(robot)
                         torque_on = True
                     robot.send_action({f"{j}.pos": v for j, v in targets.items()})
+                stamp = time.monotonic()
+                for joint in targets:
+                    last_cmd[joint] = stamp
                 self._send_json({"ok": True})
                 return
             if self.path == "/api/go":
@@ -1364,6 +1557,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     connect()
     threading.Thread(target=safety_loop, daemon=True, name="safety").start()
+    threading.Thread(target=collision_loop, daemon=True, name="contact").start()
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"Follower console listening on http://{HOST}:{PORT}", flush=True)
     try:

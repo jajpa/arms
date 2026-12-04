@@ -25,4 +25,14 @@ def load_config():
     data["safety"].setdefault("overload_pct", 80.0)
     data["safety"].setdefault("overload_seconds", 10.0)
     data["safety"].setdefault("interval", 0.5)
+    data["safety"].setdefault("collision", {})
+    collision = data["safety"]["collision"]
+    collision.setdefault("enabled", True)
+    collision.setdefault("load_pct", 35.0)
+    collision.setdefault("load_delta_pct", 20.0)
+    collision.setdefault("samples", 3)
+    collision.setdefault("interval", 0.05)
+    collision.setdefault("active_seconds", 0.3)
+    collision.setdefault("backoff_deg", 2.0)
+    collision.setdefault("gripper", False)
     return data

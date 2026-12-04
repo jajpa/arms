@@ -61,6 +61,7 @@ membership, and the tracked calibration files.
 | `safety.overload_pct` | Load threshold for the safety monitor (default 80 %) |
 | `safety.overload_seconds` | Continuous overload before release (default 10 s) |
 | `safety.interval` | Monitor sample interval (default 0.5 s) |
+| `safety.collision` | Contact guard thresholds (see below); `enabled` on by default |
 | `presets` | Named poses: body degrees, gripper 0–100 |
 
 ### `config/calibration/follower.json`
@@ -302,6 +303,41 @@ Release means **torque off on that joint only**; other joints stay energized. Th
 released joint is excluded from `Hold`, `Move all`, presets, and live sliders
 until **Clear safety** is pressed. The action is deliberately limp rather than a
 commanded home move: commanding a stalled joint can increase the load.
+
+### Contact guard
+
+The web console also watches load while it is commanding motion, so hitting the
+floor, a table, or any other object stops the arm instead of stalling into it:
+
+```json
+"safety": {
+  "collision": {
+    "enabled": true, "load_pct": 35.0, "load_delta_pct": 20.0,
+    "samples": 3, "interval": 0.05, "active_seconds": 0.3,
+    "backoff_deg": 2.0, "gripper": false
+  }
+}
+```
+
+While a joint has been commanded in the last `active_seconds`, its
+`present_load` is sampled every `interval` seconds. The first sample seeds a
+free-motion baseline; contact is a load at or above the absolute `load_pct`
+floor **and** at least `load_delta_pct` above that baseline for `samples`
+consecutive reads. That makes the trigger load-based while ignoring normal
+gravity and friction changes as the pose changes. Gripper load is excluded by
+default because holding an object is expected.
+
+On contact the joint's goal is moved `backoff_deg` away from the contact and
+the move stops; torque stays on so the arm does not drop. Travel further into
+the contacted direction is refused (live sliders and presets clamp there) while
+motion away is allowed. **Clear contact** re-arms that direction after you have
+removed the obstruction. The last event, current blocked joints, and the
+learned load baselines are shown in the console.
+
+This detects contact, not the object: there is no force/torque sensor or world
+model, so it cannot tell the floor from a table, and a contact that does not
+change load cannot be seen. Tune `load_pct` / `load_delta_pct` from the
+**Servo health** load column if a light touch is missed or a free move trips it.
 
 ## Updating
 
