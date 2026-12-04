@@ -1,1 +1,2 @@
 lerobot[feetech]==0.7.0
+evdev>=2.0

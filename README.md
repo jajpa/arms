@@ -234,6 +234,58 @@ scripts/teleoperate.sh <follower-port> <leader-port>
 Both scripts pass the repository calibration directory, so follower and leader
 calibrations are stored together under `config/calibration/`.
 
+## 7. Xbox controller
+
+`scripts/xbox_teleop.py` reads an Xbox pad through Linux evdev and sends joint
+targets to the running web console, so the console's clamping and safety
+monitor still apply.
+
+**Connect the pad**
+
+- Wired (USB-C or Xbox 360 wireless receiver): the in-kernel `xpad` driver picks
+  it up; no extra install.
+- Wireless Xbox One/Series over Bluetooth: pair with `bluetoothctl`. The
+  in-kernel driver is unreliable for these; install `xpadneo` if the pad does
+  not appear.
+
+**Permissions** — input devices belong to the `input` group:
+
+```bash
+sudo usermod -aG input "$USER"   # then log out and back in
+# or run the script under: newgrp input
+```
+
+**Check and run**
+
+```bash
+scripts/xbox_teleop.py --list       # name, vendor:product, gamepad/other
+scripts/xbox_teleop.py --dry-run    # print targets, arm untouched
+scripts/xbox_teleop.py              # drive the arm (web console must be running)
+```
+
+Options: `--device /dev/input/eventN`, `--speed 35` (deg/s), `--deadzone 0.12`,
+`--url http://127.0.0.1:8765`.
+
+**Mapping**
+
+| Input | Action |
+|-------|--------|
+| Left stick X | shoulder_pan |
+| Left stick Y | shoulder_lift (up = raise) |
+| Right stick Y | elbow_flex |
+| Right stick X | wrist_flex |
+| D-pad left/right | wrist_roll |
+| Right trigger | gripper (released = open, pulled = closed) |
+| LB (hold) | deadman — no motion is sent unless held |
+| A | home pose (hold LB) |
+| B | release all joints (limp) |
+| X | hold pose (torque on) |
+| Back / Start | quit |
+
+Releasing the deadman stops commands and the arm holds its pose. Joints that the
+safety monitor has released are frozen at their live position and ignored by
+the controller until **Clear safety** in the web console.
+
 ## Safety monitor
 
 Configured in `config/arm.json`:
