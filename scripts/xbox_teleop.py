@@ -166,6 +166,9 @@ class Console:
     def action(self, path: str) -> dict:
         return self._request(path, {})
 
+    def go(self, targets: dict[str, float], duration: float = 1.5) -> dict:
+        return self._request("/api/go", {"targets": targets, "duration": duration})
+
 
 def limits_from_state(state: dict) -> dict[str, tuple[float, float]]:
     limits = {}
@@ -355,6 +358,7 @@ def run(args) -> int:
 
     limits = limits_from_state(state) if state else dict(DEFAULT_LIMITS)
     live = live_from_state(state) if state else {}
+    presets = (state or {}).get("presets") or {}
     targets = {j: live.get(j, sum(limits[j]) / 2.0) for j in JOINTS if j in limits}
 
     dev = open_gamepad(args.device)
@@ -367,8 +371,18 @@ def run(args) -> int:
     last_post = 0.0
     last_refresh = 0.0
     last_status = 0.0
+    last_log = 0.0
     error_shown = False
     released: set[str] = set()
+
+    def send(fn, label: str) -> None:
+        """Run a console action without letting an HTTP error kill the loop."""
+        try:
+            fn()
+        except urllib.error.HTTPError as exc:
+            print(f"\n{label} failed: HTTP {exc.code} {exc.reason}")
+        except (urllib.error.URLError, OSError) as exc:
+            print(f"\n{label} failed: {exc}")
 
     try:
         while True:
@@ -410,6 +424,7 @@ def run(args) -> int:
                     error_shown = False
                     limits = limits_from_state(fresh)
                     live = live_from_state(fresh)
+                    presets = fresh.get("presets") or presets
                     released = set(fresh.get("safety", {}).get("released", []))
                     for joint in JOINTS:
                         if joint in live and joint not in targets:
@@ -425,20 +440,27 @@ def run(args) -> int:
                 pad_state.pressed.discard("relax")
                 print("\nRelax (limp).")
                 if not args.dry_run:
-                    console.action("/api/relax")
+                    send(lambda: console.action("/api/relax"), "Relax")
             if "hold" in pad_state.pressed:
                 pad_state.pressed.discard("hold")
                 print("\nHold (torque on).")
                 if not args.dry_run:
-                    console.action("/api/hold")
+                    send(lambda: console.action("/api/hold"), "Hold")
             if "home" in pad_state.pressed:
                 pad_state.pressed.discard("home")
-                if pad_state.deadman:
-                    print("\nHome.")
-                    if not args.dry_run:
-                        console.action("/api/home")
-                else:
+                if not pad_state.deadman:
                     print("\nHold LB to send the home command.")
+                else:
+                    home_pose = next(
+                        (pose for name, pose in presets.items() if str(name).lower() == "home"),
+                        None,
+                    )
+                    if home_pose is None:
+                        print("\nNo Home preset in the console; skipping.")
+                    else:
+                        print("\nHome.")
+                        if not args.dry_run:
+                            send(lambda: console.go(home_pose, 1.5), "Home")
 
             before = dict(targets)
             sticks = {j: v for j, v in pad_state.sticks.items() if j not in released}
@@ -460,6 +482,11 @@ def run(args) -> int:
                     payload = {j: round(v, 2) for j, v in targets.items()}
                     try:
                         console.jog(payload)
+                        if now - last_log > 0.5:
+                            last_log = now
+                            print("jog " + " ".join(
+                                f"{j}={payload[j]:.1f}" for j in JOINTS if j in payload
+                            ), flush=True)
                     except urllib.error.HTTPError as exc:
                         if not error_shown:
                             print(f"\nJog rejected ({exc.code}): {exc.read().decode(errors='replace')}")
