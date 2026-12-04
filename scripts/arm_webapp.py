@@ -54,6 +54,8 @@ COLLISION_GRIPPER = bool(COLLISION.get("gripper", False))
 
 BODY = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
 JOINTS = BODY + ["gripper"]
+# The gripper holds objects, so sustained load is normal: never auto-release it.
+OVERLOAD_EXEMPT = {"gripper"}
 JOINT_IDS = {
     "shoulder_pan": 1,
     "shoulder_lift": 2,
@@ -653,7 +655,10 @@ def safety_loop():
         try:
             r = robot
             if r is not None and getattr(r, "is_connected", False):
-                available = [j for j in _available(r) if j not in safety["released"]]
+                available = [
+                    j for j in _available(r)
+                    if j not in safety["released"] and j not in OVERLOAD_EXEMPT
+                ]
                 if available:
                     with robot_lock:
                         loads = r.bus.sync_read("present_load", available, normalize=False)
@@ -841,7 +846,7 @@ INDEX_HTML = r"""<!doctype html>
   <div id="safety-banner" class="banner" style="display:none; border-color:rgba(248,113,113,.5); background:rgba(248,113,113,.08); color:var(--destructive)"></div>
   <div id="contact-banner" class="banner" style="display:none; border-color:rgba(245,158,11,.5); background:rgba(245,158,11,.08); color:#fbbf24"></div>
 
-  <div class="banner">The arm holds its pose while torque is on. Before moving, ensure the workspace is clear and the arm can travel without obstruction. <b>Release</b> makes all joints limp. Sliders set <b>targets</b>; the large joint value is the <b>live</b> position. If a servo's load spikes above its free-motion level while moving, that joint stops at contact and refuses to push further in that direction.</div>
+  <div class="banner">The arm holds its pose while torque is on. Before moving, ensure the workspace is clear and the arm can travel without obstruction. <b>Release</b> makes all joints limp. Sliders set <b>targets</b>; the large joint value is the <b>live</b> position. When contact detection is enabled, a servo whose load spikes above its free-motion level stops at contact and refuses to push further in that direction.</div>
 
   <div class="section">
     <div class="section-head"><h2>Control</h2><span class="muted">targets, presets, and per-joint moves</span></div>

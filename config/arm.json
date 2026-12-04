@@ -14,7 +14,7 @@
         "overload_seconds": 10.0,
         "interval": 0.5,
         "collision": {
-            "enabled": true,
+            "enabled": false,
             "load_pct": 35.0,
             "load_delta_pct": 20.0,
             "samples": 3,

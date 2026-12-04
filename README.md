@@ -61,7 +61,7 @@ membership, and the tracked calibration files.
 | `safety.overload_pct` | Load threshold for the safety monitor (default 80 %) |
 | `safety.overload_seconds` | Continuous overload before release (default 10 s) |
 | `safety.interval` | Monitor sample interval (default 0.5 s) |
-| `safety.collision` | Contact guard thresholds (see below); `enabled` on by default |
+| `safety.collision` | Contact guard thresholds (see below); currently disabled in the repo config |
 | `presets` | Named poses: body degrees, gripper 0–100 |
 
 ### `config/calibration/follower.json`
@@ -299,7 +299,9 @@ Configured in `config/arm.json`:
 
 Each sample reads `present_load`, `servo_status`, and `torque_enable` for every
 available joint. A joint is released when `|load| ≥ 80 %` or a temperature /
-current / overload alarm bit is set continuously for 10 s.
+current / overload alarm bit is set continuously for 10 s. The **gripper is
+permanently exempt** from overload release: holding an object is normal load,
+and making it limp would drop the object.
 
 Release means **torque off on that joint only**; other joints stay energized. The
 released joint is excluded from `Hold`, `Move all`, presets, and live sliders
@@ -314,7 +316,7 @@ floor, a table, or any other object stops the arm instead of stalling into it:
 ```json
 "safety": {
   "collision": {
-    "enabled": true, "load_pct": 35.0, "load_delta_pct": 20.0,
+    "enabled": false, "load_pct": 35.0, "load_delta_pct": 20.0,
     "samples": 3, "interval": 0.05, "active_seconds": 0.3,
     "backoff_deg": 2.0, "gripper": false
   }
