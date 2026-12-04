@@ -239,7 +239,9 @@ calibrations are stored together under `config/calibration/`.
 
 `scripts/xbox_teleop.py` reads an Xbox pad through Linux evdev and sends joint
 targets to the running web console, so the console's clamping and safety
-monitor still apply.
+monitor still apply. Full guide: [`docs/controller.md`](docs/controller.md).
+Live mapping screen: **http://127.0.0.1:8765/controller** (the **Controller**
+button in the console opens it in a new tab).
 
 **Connect the pad**
 
@@ -276,7 +278,7 @@ Options: `--device /dev/input/eventN`, `--speed 35` (deg/s), `--deadzone 0.12`,
 | Right stick Y | elbow_flex |
 | Right stick X | wrist_flex |
 | D-pad left/right | wrist_roll |
-| Right trigger | gripper (released = open, pulled = closed) |
+| Right trigger | tap to toggle gripper open/closed (hold LB) |
 | LB (hold) | deadman — no motion is sent unless held |
 | A | home pose (hold LB) |
 | B | release all joints (limp) |

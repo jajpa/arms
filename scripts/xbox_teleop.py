@@ -14,7 +14,7 @@ Controls (Xbox layout on Linux):
     Right stick Y     elbow_flex
     Right stick X     wrist_flex
     D-pad left/right  wrist_roll
-    Right trigger     gripper (released = open, pulled = closed)
+    Right trigger     toggle gripper open/closed (tap)
     LB (hold)         deadman: required for any motion
     A                 home pose
     B                 release all joints (limp)
@@ -108,7 +108,7 @@ def clamp(value: float, limits: tuple[float, float]) -> float:
 def step_targets(
     current: dict[str, float],
     sticks: dict[str, float],
-    trigger: float,
+    gripper_target: float,
     limits: dict[str, tuple[float, float]],
     dt: float,
     speed: float,
@@ -117,8 +117,8 @@ def step_targets(
     """Advance joint targets by one tick.
 
     ``sticks`` holds a signed command per arm joint in [-1, 1].  With the
-    deadman released nothing changes, so the arm simply holds.  The trigger
-    sets the gripper absolutely: 0 = open, 1 = closed.
+    deadman released nothing changes, so the arm simply holds.  ``gripper_target``
+    is the latched gripper position (0 = closed, 100 = open).
     """
     out = dict(current)
     if not deadman:
@@ -130,7 +130,7 @@ def step_targets(
         out[joint] = clamp(out.get(joint, 0.0) + command * speed * dt, (lo, hi))
     if "gripper" in limits:
         lo, hi = limits["gripper"]
-        out["gripper"] = clamp(lo + trigger * (hi - lo), (lo, hi))
+        out["gripper"] = clamp(gripper_target, (lo, hi))
     return out
 
 
@@ -265,10 +265,13 @@ def open_gamepad(path: str | None):
 @dataclass
 class PadState:
     sticks: dict[str, float] = field(default_factory=dict)
-    trigger: float = 0.0
+    trigger: float = 0.0          # right trigger, 0 = released
+    trigger_left: float = 0.0
     hat_x: float = 0.0
+    hat_y: float = 0.0
     deadman: bool = False
-    pressed: set[str] = field(default_factory=set)
+    buttons: dict[str, bool] = field(default_factory=dict)  # level state
+    pressed: set[str] = field(default_factory=set)          # edge state
 
 
 class Pad:
@@ -277,13 +280,33 @@ class Pad:
 
         self.dev = dev
         self.ranges = {}
-        for code in ("ABS_X", "ABS_Y", "ABS_RX", "ABS_RY", "ABS_RZ", "ABS_HAT0X", "ABS_HAT0Y"):
+        self.initial = {}
+        for code in ("ABS_X", "ABS_Y", "ABS_RX", "ABS_RY", "ABS_Z", "ABS_RZ",
+                     "ABS_HAT0X", "ABS_HAT0Y"):
             try:
                 info = dev.absinfo(getattr(evdev.ecodes, code))
                 self.ranges[code] = (info.min, info.max)
+                self.initial[code] = info.value
             except (AttributeError, OSError):
                 pass
         self.state = PadState()
+        # Start from the device's current values so a reader that never sees an
+        # event still gets a valid resting state.
+        for code, (joint, sign) in STICK_MAP.items():
+            if code in self.ranges:
+                lo, hi = self.ranges[code]
+                value = normalize_axis(self.initial[code], lo, hi) * sign
+                self.state.sticks[joint] = apply_deadzone(value, DEADZONE)
+        if "ABS_RZ" in self.ranges:
+            lo, hi = self.ranges["ABS_RZ"]
+            self.state.trigger = normalize_trigger(self.initial["ABS_RZ"], lo, hi)
+        if "ABS_Z" in self.ranges:
+            lo, hi = self.ranges["ABS_Z"]
+            self.state.trigger_left = normalize_trigger(self.initial["ABS_Z"], lo, hi)
+        if "ABS_HAT0X" in self.ranges:
+            self.state.hat_x = float(self.initial["ABS_HAT0X"])
+        if "ABS_HAT0Y" in self.ranges:
+            self.state.hat_y = float(self.initial["ABS_HAT0Y"])
 
     def poll(self, timeout: float) -> PadState:
         # Read whatever is queued, then return the accumulated state.
@@ -309,7 +332,8 @@ class Pad:
 
         if event.type == evdev.ecodes.EV_ABS:
             name = next(
-                (n for n in names if n in STICK_MAP or n in ("ABS_RZ", "ABS_HAT0X")),
+                (n for n in names if n in STICK_MAP
+                 or n in ("ABS_Z", "ABS_RZ", "ABS_HAT0X", "ABS_HAT0Y")),
                 names[0],
             )
             lo, hi = self.ranges.get(name, (event.value, event.value))
@@ -319,8 +343,12 @@ class Pad:
                 self.state.sticks[joint] = apply_deadzone(value, DEADZONE)
             elif name == "ABS_RZ":
                 self.state.trigger = normalize_trigger(event.value, lo, hi)
+            elif name == "ABS_Z":
+                self.state.trigger_left = normalize_trigger(event.value, lo, hi)
             elif name == "ABS_HAT0X":
                 self.state.hat_x = float(event.value)
+            elif name == "ABS_HAT0Y":
+                self.state.hat_y = float(event.value)
             return
 
         if event.type == evdev.ecodes.EV_KEY:
@@ -330,7 +358,9 @@ class Pad:
             down = event.value == 1
             if action == "deadman":
                 self.state.deadman = down
-            elif down:
+            else:
+                self.state.buttons[action] = down
+            if down:
                 self.state.pressed.add(action)
 
 
@@ -360,6 +390,8 @@ def run(args) -> int:
     live = live_from_state(state) if state else {}
     presets = (state or {}).get("presets") or {}
     targets = {j: live.get(j, sum(limits[j]) / 2.0) for j in JOINTS if j in limits}
+    g_lo, g_hi = limits.get("gripper", (0.0, 100.0))
+    gripper_target = clamp(live.get("gripper", (g_lo + g_hi) / 2.0), (g_lo, g_hi))
 
     dev = open_gamepad(args.device)
     print(f"Controller: {dev.name} ({dev.path})")
@@ -374,6 +406,7 @@ def run(args) -> int:
     last_log = 0.0
     error_shown = False
     released: set[str] = set()
+    prev_rt = False
 
     def send(fn, label: str) -> None:
         """Run a console action without letting an HTTP error kill the loop."""
@@ -435,6 +468,10 @@ def run(args) -> int:
                         # keep integrating a target that would jump when cleared.
                         if joint in released and joint in live:
                             targets[joint] = live[joint]
+                    if "gripper" in limits:
+                        gripper_target = clamp(gripper_target, limits["gripper"])
+                    if "gripper" in released and "gripper" in live:
+                        gripper_target = live["gripper"]
 
             if "relax" in pad_state.pressed:
                 pad_state.pressed.discard("relax")
@@ -462,13 +499,23 @@ def run(args) -> int:
                         if not args.dry_run:
                             send(lambda: console.go(home_pose, 1.5), "Home")
 
+            # Right trigger tap toggles the gripper; it latches between moves.
+            rt_down = pad_state.trigger >= 0.5
+            if rt_down and not prev_rt and "gripper" in limits and "gripper" not in released:
+                if not pad_state.deadman:
+                    print("\nHold LB to toggle the gripper.")
+                else:
+                    g_lo, g_hi = limits["gripper"]
+                    gripper_target = g_lo if gripper_target > (g_lo + g_hi) / 2.0 else g_hi
+                    print("\nGripper " + ("open." if gripper_target == g_hi else "closed."))
+            prev_rt = rt_down
+
             before = dict(targets)
             sticks = {j: v for j, v in pad_state.sticks.items() if j not in released}
             if HAT_X_JOINT not in released:
                 sticks[HAT_X_JOINT] = pad_state.hat_x
-            trigger = pad_state.trigger if pad_state.trigger > 0.0 else 0.0
             targets = step_targets(
-                targets, sticks, trigger, limits, dt, args.speed, pad_state.deadman,
+                targets, sticks, gripper_target, limits, dt, args.speed, pad_state.deadman,
             )
 
             if pad_state.deadman and changed_enough(before, targets):
@@ -517,20 +564,19 @@ def selftest() -> None:
 
     # Deadman released: nothing moves.
     t = {"shoulder_pan": 0.0, "gripper": 10.0}
-    assert step_targets(t, {"shoulder_pan": 1.0}, 1.0, limits, 0.1, 30, False) == t
+    assert step_targets(t, {"shoulder_pan": 1.0}, 10.0, limits, 0.1, 30, False) == t
 
     # Deadman held: integrates at the requested rate.
-    moved = step_targets(t, {"shoulder_pan": 1.0}, 0.0, limits, 0.1, 30, True)
+    moved = step_targets(t, {"shoulder_pan": 1.0}, 10.0, limits, 0.1, 30, True)
     assert abs(moved["shoulder_pan"] - 3.0) < 1e-9
 
     # Clamped at the joint limit.
     near = {"shoulder_pan": 89.0, "gripper": 0.0}
     assert step_targets(near, {"shoulder_pan": 1.0}, 0.0, limits, 1.0, 30, True)["shoulder_pan"] == 90.0
 
-    # Trigger drives the gripper absolutely; released = open.
-    grip = step_targets({"gripper": 0.0}, {}, 0.5, limits, 0.1, 30, True)
-    assert grip["gripper"] == 50.0
-    assert step_targets({"gripper": 50.0}, {}, 0.0, limits, 0.1, 30, True)["gripper"] == 0.0
+    # Gripper is a latched target, not a trigger position.
+    assert step_targets({"gripper": 0.0}, {}, 50.0, limits, 0.1, 30, True)["gripper"] == 50.0
+    assert step_targets({"gripper": 50.0}, {}, 100.0, limits, 0.1, 30, True)["gripper"] == 100.0
     assert changed_enough(t, moved)
     assert not changed_enough(t, dict(t))
     print("selftest OK")

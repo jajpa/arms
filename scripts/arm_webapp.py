@@ -24,6 +24,7 @@ from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arm_config import load_config  # noqa: E402
+from xbox_teleop import Pad  # noqa: E402
 
 CFG = load_config()
 DEV = CFG["port"]
@@ -79,6 +80,104 @@ collision_state = {"blocked": {}, "events": []}
 collision_streak = {}  # joint -> {"count": int, "load_pct": float}
 load_baseline = {}  # joint -> free-motion load % (EWMA), contact adds on top
 last_cmd = {}  # joint -> monotonic timestamp of the last position command
+
+PAD = {"connected": False, "name": None, "error": None, "state": None, "updated": 0.0}
+PAD_LOCK = threading.Lock()
+
+
+def find_gamepad():
+    """Open the first Xbox/gamepad event device, or return (None, reason)."""
+    try:
+        import evdev
+    except ImportError:
+        return None, "evdev is not installed"
+    best = None
+    for path in evdev.list_devices():
+        try:
+            dev = evdev.InputDevice(path)
+        except OSError:
+            continue
+        caps = set(dev.capabilities(absinfo=False).get(evdev.ecodes.EV_ABS, []))
+        if {evdev.ecodes.ABS_X, evdev.ecodes.ABS_Y, evdev.ecodes.ABS_RX} <= caps:
+            if dev.info.vendor == 0x045E:
+                if best is not None:
+                    best.close()
+                return dev, None
+            if best is None:
+                best = dev
+            else:
+                dev.close()
+        else:
+            dev.close()
+    if best is None:
+        return None, "no gamepad found"
+    return best, None
+
+
+def pad_loop():
+    """Read the controller independently of the teleop script."""
+    dev = None
+    pad = None
+    while True:
+        if dev is None:
+            dev, err = find_gamepad()
+            if dev is None:
+                with PAD_LOCK:
+                    PAD.update({"connected": False, "name": None, "error": err,
+                                "state": None, "updated": time.monotonic()})
+                time.sleep(2.0)
+                continue
+            try:
+                pad = Pad(dev)
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    dev.close()
+                except OSError:
+                    pass
+                dev = None
+                with PAD_LOCK:
+                    PAD.update({"connected": False, "name": None,
+                                "error": f"{type(exc).__name__}: {exc}",
+                                "state": None, "updated": time.monotonic()})
+                time.sleep(1.0)
+                continue
+        try:
+            st = pad.poll(0.05)
+        except OSError:
+            try:
+                dev.close()
+            except OSError:
+                pass
+            dev = pad = None
+            time.sleep(0.5)
+            continue
+        snap = {
+            "sticks": {k: round(v, 4) for k, v in st.sticks.items()},
+            "trigger": round(st.trigger, 4),
+            "trigger_left": round(st.trigger_left, 4),
+            "hat_x": st.hat_x,
+            "hat_y": st.hat_y,
+            "deadman": st.deadman,
+            "buttons": dict(st.buttons),
+        }
+        with PAD_LOCK:
+            PAD.update({"connected": True, "name": dev.name, "error": None,
+                        "state": snap, "updated": time.monotonic()})
+
+
+def get_pad_state():
+    with PAD_LOCK:
+        d = dict(PAD)
+        state = dict(d["state"] or {})
+        updated = d["updated"]
+    age = round(time.monotonic() - updated, 2) if updated else None
+    return {
+        "connected": d["connected"],
+        "name": d["name"],
+        "error": d["error"],
+        "age": age,
+        **state,
+    }
 
 
 def limits_from_calibration(cal, available=JOINTS):
@@ -726,6 +825,7 @@ INDEX_HTML = r"""<!doctype html>
     <div id="status" class="pill off"><span class="dot"></span><span id="status-text">connecting</span></div>
     <div id="torque-pill" class="pill off"><span class="dot"></span><span>torque</span></div>
     <span class="spacer"></span>
+    <button onclick="window.open('/controller','_blank','noopener')">Controller</button>
     <button id="reconnect">Reconnect</button>
     <button id="hold">Hold</button>
     <button id="release" class="danger">Release</button>
@@ -1415,6 +1515,279 @@ try {
 """
 
 
+CONTROLLER_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xbox Controller — SO-101</title>
+<style>
+  :root {
+    --background: #09090b;
+    --foreground: #fafafa;
+    --card: #0e0e11;
+    --muted: #a1a1aa;
+    --muted-foreground: #71717a;
+    --border: #27272a;
+    --accent: #22d3ee;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --bad: #f87171;
+    --radius: 8px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--background); color: var(--foreground);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    padding: 28px clamp(16px, 4vw, 48px) 56px;
+    max-width: 1080px; margin: 0 auto;
+  }
+  a { color: inherit; }
+  header { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 18px; }
+  header h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: -.01em; }
+  header h1 span { color: var(--muted-foreground); }
+  .back {
+    color: var(--muted); text-decoration: none; font-size: 13px;
+    height: 30px; display: inline-flex; align-items: center; gap: 6px;
+    padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius);
+  }
+  .back:hover { color: var(--foreground); border-color: #3f3f46; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 11px;
+    border-radius: 999px; font-size: 12px; font-weight: 500;
+    border: 1px solid var(--border); background: var(--card); color: var(--muted-foreground);
+  }
+  .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: #71717a; }
+  .pill.on { color: var(--ok); border-color: rgba(52,211,153,.3); }
+  .pill.on .dot { background: var(--ok); }
+  .pill.off { color: var(--bad); border-color: rgba(248,113,113,.3); }
+  .pill.off .dot { background: var(--bad); }
+  .spacer { margin-left: auto; }
+  .device { color: var(--muted-foreground); font-size: 12px; }
+  .banner {
+    border: 1px solid var(--border); background: var(--card); color: var(--muted);
+    border-radius: var(--radius); padding: 9px 13px; font-size: 12.5px; margin-bottom: 16px;
+  }
+  .grid { display: grid; grid-template-columns: 1.15fr .85fr; gap: 12px; }
+  @media (max-width: 880px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px; box-shadow: 0 1px 2px 0 rgb(0 0 0 / .05);
+  }
+  .card h2 {
+    margin: 0 0 14px; font-size: 13px; font-weight: 600;
+    display: flex; align-items: baseline; gap: 8px;
+  }
+  .card h2 .note { margin-left: auto; color: var(--muted-foreground); font-size: 11.5px; font-weight: 400; }
+  .sticks { display: flex; gap: 32px; justify-content: center; padding: 4px 0 12px; }
+  .stick-wrap { text-align: center; }
+  .stick {
+    position: relative; width: 148px; height: 148px; margin: 0 auto 10px;
+    border-radius: 50%; border: 1px solid var(--border); background: #0b0b0e;
+  }
+  .stick::before, .stick::after { content: ""; position: absolute; background: #1c1c20; }
+  .stick::before { left: 50%; top: 14px; bottom: 14px; width: 1px; }
+  .stick::after { top: 50%; left: 14px; right: 14px; height: 1px; }
+  .stick .dot {
+    position: absolute; left: 50%; top: 50%; width: 20px; height: 20px;
+    border-radius: 50%; background: var(--accent);
+    box-shadow: 0 0 0 5px rgba(34,211,238,.12);
+    transform: translate(-50%, -50%); will-change: transform;
+  }
+  .stick-label { font-size: 12px; color: var(--muted); }
+  .stick-sub { font-size: 11px; color: var(--muted-foreground); }
+  .triggers { display: grid; gap: 10px; margin: 6px 0 2px; }
+  .trigger {
+    display: grid; grid-template-columns: 28px 1fr 42px; gap: 10px;
+    align-items: center; font-size: 12px; color: var(--muted);
+  }
+  .trigger .val { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+  .bar { height: 8px; border-radius: 999px; background: #18181b; border: 1px solid var(--border); overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--accent); }
+  .dpad-row { display: flex; gap: 22px; align-items: center; margin-bottom: 16px; }
+  .dpad { display: grid; grid-template-columns: repeat(3, 30px); grid-template-rows: repeat(3, 30px); gap: 4px; }
+  .dpad div {
+    display: flex; align-items: center; justify-content: center;
+    border: 1px solid var(--border); border-radius: 6px; background: #0b0b0e;
+    color: #52525b; font-size: 14px;
+  }
+  .dpad div.on { border-color: rgba(34,211,238,.55); background: rgba(34,211,238,.12); color: var(--accent); }
+  .dpad .hub { border-style: dashed; background: transparent; }
+  .dpad-note { color: var(--muted-foreground); font-size: 12px; line-height: 1.7; }
+  .buttons { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+  .chip {
+    min-width: 36px; height: 34px; padding: 0 10px;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 1px solid var(--border); border-radius: 8px;
+    font-size: 12px; font-weight: 600; color: var(--muted);
+  }
+  .chip.on { color: var(--accent); border-color: rgba(34,211,238,.5); background: rgba(34,211,238,.10); }
+  .chip.wide { min-width: 64px; }
+  .deadman-row { display: flex; align-items: center; gap: 10px; }
+  .deadman-row .hint { color: var(--muted-foreground); font-size: 11.5px; }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; margin-top: 2px; }
+  th, td { padding: 7px 8px; border-bottom: 1px solid #1c1c20; text-align: left; }
+  th { color: var(--muted-foreground); font-weight: 500; font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; }
+  td:first-child { color: var(--foreground); font-weight: 500; width: 38%; }
+  td:last-child { color: var(--muted); }
+  tr:last-child td { border-bottom: none; }
+  .foot { color: var(--muted-foreground); font-size: 12px; margin-top: 16px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+  <header>
+    <a class="back" href="/">← Console</a>
+    <h1>Xbox <span>Controller</span></h1>
+    <div id="conn" class="pill off"><span class="dot"></span><span id="conn-text">connecting</span></div>
+    <span class="spacer"></span>
+    <span class="device" id="device"></span>
+  </header>
+
+  <div class="banner">
+    This screen reads the pad directly, so it works whether or not the teleop script is running.
+    Motion is only sent by <span class="mono">scripts/xbox_teleop.py</span>, and only while the deadman (LB) is held.
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Sticks <span class="note">left: pan / lift · right: elbow / wrist</span></h2>
+      <div class="sticks">
+        <div class="stick-wrap">
+          <div class="stick"><div id="dot-left" class="dot"></div></div>
+          <div class="stick-label">Left stick</div>
+          <div class="stick-sub">shoulder pan · lift</div>
+        </div>
+        <div class="stick-wrap">
+          <div class="stick"><div id="dot-right" class="dot"></div></div>
+          <div class="stick-label">Right stick</div>
+          <div class="stick-sub">wrist flex · elbow</div>
+        </div>
+      </div>
+      <div class="triggers">
+        <div class="trigger"><span>LT</span><div class="bar"><i id="lt-bar"></i></div><span class="val" id="lt-val">0%</span></div>
+        <div class="trigger"><span>RT</span><div class="bar"><i id="rt-bar"></i></div><span class="val" id="rt-val">0%</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Buttons</h2>
+      <div class="dpad-row">
+        <div class="dpad">
+          <div></div><div id="dpad-up">↑</div><div></div>
+          <div id="dpad-left">←</div><div class="hub"></div><div id="dpad-right">→</div>
+          <div></div><div id="dpad-down">↓</div><div></div>
+        </div>
+        <div class="dpad-note">D-pad ← / →<br><span class="mono">wrist_roll</span></div>
+      </div>
+      <div class="buttons">
+        <div id="b-lb" class="chip wide">LB</div>
+        <div id="b-rb" class="chip wide">RB</div>
+        <div id="b-a" class="chip">A</div>
+        <div id="b-b" class="chip">B</div>
+        <div id="b-x" class="chip">X</div>
+        <div id="b-y" class="chip">Y</div>
+        <div id="b-start" class="chip wide">Start</div>
+        <div id="b-back" class="chip wide">Back</div>
+      </div>
+      <div class="deadman-row">
+        <div id="deadman" class="pill"><span class="dot"></span><span id="deadman-text">deadman released</span></div>
+        <span class="hint" id="deadman-hint">hold LB to allow motion</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:12px">
+    <h2>Mapping</h2>
+    <table>
+      <thead><tr><th>Input</th><th>Action</th></tr></thead>
+      <tbody>
+        <tr><td>Left stick X</td><td>shoulder_pan</td></tr>
+        <tr><td>Left stick Y</td><td>shoulder_lift (up = raise)</td></tr>
+        <tr><td>Right stick Y</td><td>elbow_flex</td></tr>
+        <tr><td>Right stick X</td><td>wrist_flex</td></tr>
+        <tr><td>D-pad ← / →</td><td>wrist_roll</td></tr>
+        <tr><td>Right trigger</td><td>tap to toggle gripper open/closed (hold LB)</td></tr>
+        <tr><td>LB (hold)</td><td>deadman — no motion is sent while released</td></tr>
+        <tr><td>A</td><td>Home preset (hold LB)</td></tr>
+        <tr><td>B</td><td>Release all joints (limp)</td></tr>
+        <tr><td>X</td><td>Hold pose (torque on)</td></tr>
+        <tr><td>Back / Start</td><td>Quit the teleop script</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="foot">
+    Targets are integrated at ~35°/s, clamped to the calibrated limits, and ignored for joints the
+    safety monitor has released. If the arm shows a <span class="mono">contact</span> badge, clear it in
+    the console before pushing that joint again.
+  </div>
+
+<script>
+  const $ = (s) => document.querySelector(s);
+  const clamp01 = (v) => Math.max(0, Math.min(1, Number(v) || 0));
+
+  function place(sel, x, y) {
+    const el = $(sel);
+    el.style.transform =
+      "translate(calc(-50% + " + (x * 52) + "px), calc(-50% + " + (-y * 52) + "px))";
+  }
+  function setOn(sel, on) { $(sel).classList.toggle("on", !!on); }
+
+  function render(p) {
+    const st = p.sticks || {};
+    place("#dot-left", st.shoulder_pan || 0, st.shoulder_lift || 0);
+    place("#dot-right", st.wrist_flex || 0, st.elbow_flex || 0);
+
+    const lt = clamp01(p.trigger_left), rt = clamp01(p.trigger);
+    $("#lt-bar").style.width = (lt * 100) + "%";
+    $("#rt-bar").style.width = (rt * 100) + "%";
+    $("#lt-val").textContent = Math.round(lt * 100) + "%";
+    $("#rt-val").textContent = Math.round(rt * 100) + "%";
+
+    const hx = p.hat_x || 0, hy = p.hat_y || 0;
+    setOn("#dpad-left", hx < 0); setOn("#dpad-right", hx > 0);
+    setOn("#dpad-up", hy < 0); setOn("#dpad-down", hy > 0);
+
+    const b = p.buttons || {};
+    setOn("#b-lb", p.deadman); setOn("#b-rb", !!b.rb);
+    setOn("#b-a", !!b.home); setOn("#b-b", !!b.relax);
+    setOn("#b-x", !!b.hold); setOn("#b-y", !!b.y);
+    setOn("#b-start", !!b.quit); setOn("#b-back", !!b.quit);
+
+    const dm = $("#deadman");
+    dm.classList.toggle("on", !!p.deadman);
+    $("#deadman-text").textContent = p.deadman ? "deadman held" : "deadman released";
+    $("#deadman-hint").textContent = p.deadman ? "motion enabled" : "hold LB to allow motion";
+  }
+
+  async function tick() {
+    try {
+      const r = await fetch("/api/pad", { cache: "no-store" });
+      const p = await r.json();
+      const fresh = p.connected && (p.age == null || p.age < 1.0);
+      const pill = $("#conn");
+      pill.className = "pill " + (fresh ? "on" : "off");
+      $("#conn-text").textContent = fresh ? "controller connected"
+        : (p.connected ? "stale" : "no controller");
+      $("#device").textContent = p.name || p.error || "";
+      if (fresh) render(p);
+    } catch (e) {
+      const pill = $("#conn");
+      pill.className = "pill off";
+      $("#conn-text").textContent = "console offline";
+    }
+    setTimeout(tick, 50);
+  }
+  tick();
+</script>
+</body>
+</html>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ArmConsole/1.0"
 
@@ -1446,6 +1819,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/state":
             self._send_json(get_state())
+            return
+        if self.path == "/controller":
+            body = CONTROLLER_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/api/pad":
+            self._send_json(get_pad_state())
             return
         if self.path == "/api/telemetry":
             self._send_json(get_telemetry())
@@ -1558,6 +1942,7 @@ def main():
     connect()
     threading.Thread(target=safety_loop, daemon=True, name="safety").start()
     threading.Thread(target=collision_loop, daemon=True, name="contact").start()
+    threading.Thread(target=pad_loop, daemon=True, name="pad").start()
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"Follower console listening on http://{HOST}:{PORT}", flush=True)
     try:
