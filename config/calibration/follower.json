@@ -30,9 +30,9 @@
     "wrist_roll": {
         "id": 5,
         "drive_mode": 0,
-        "homing_offset": -1445,
-        "range_min": 7,
-        "range_max": 3769
+        "homing_offset": -120,
+        "range_min": 513,
+        "range_max": 2721
     },
     "gripper": {
         "id": 6,

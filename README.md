@@ -174,6 +174,38 @@ scripts/recalibrate_joint.py --joint wrist_roll
 It re-records that joint only, writes its offset/limits to the servo, and
 updates `config/calibration/follower.json`. Back up the file first if needed.
 
+### Find mechanical limits (stall test)
+
+`scripts/limit_test.py` drives selected joints slowly toward both ends and stops
+when the encoder no longer moves and the load rises. It backs off, never keeps
+pushing, and writes a report to `config/calibration/limits_tested.json`.
+
+```bash
+newgrp dialout
+scripts/limit_test.py --ids 5                 # one motor, report only
+scripts/limit_test.py                         # all six
+scripts/limit_test.py --selftest              # detection logic, no hardware
+```
+
+Pass `--apply` to update `range_min`/`range_max` in the calibration JSON (backup
+kept). Run it only with the arm free to travel; an external contact looks like an
+end.
+
+### Calibrate a replaced joint
+
+```bash
+# drive it into both stops (slow, load-limited), home at the midpoint, write
+scripts/calibrate_joint_motorized.py --joint wrist_roll --apply
+
+# or move it by hand through the range for 45 s
+scripts/calibrate_joint_manual.py --joint wrist_roll --seconds 45 --apply
+```
+
+Both write the servo limits and update `config/calibration/follower.json` with a
+timestamped backup. The motorized method needs the joint free of table/arm
+contact; the resulting range is only as large as the space available in the
+current pose.
+
 ## 4. Web console
 
 ```bash

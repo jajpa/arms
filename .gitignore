@@ -2,3 +2,5 @@
 *.pyc
 __pycache__/
 .calibration/
+config/calibration/*.bak-*
+config/calibration/limits_tested.json
