@@ -24,8 +24,8 @@
         "id": 4,
         "drive_mode": 0,
         "homing_offset": 1804,
-        "range_min": 745,
-        "range_max": 3127
+        "range_min": 746,
+        "range_max": 3128
     },
     "wrist_roll": {
         "id": 5,
