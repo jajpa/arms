@@ -1813,7 +1813,7 @@ CONTROLLER_HTML = r"""<!doctype html>
         <tr><td>D-pad ← / →</td><td>wrist_roll</td></tr>
         <tr><td>Right trigger</td><td>tap to toggle gripper open/closed (hold LB)</td></tr>
         <tr><td>LB (hold)</td><td>deadman — no motion is sent while released</td></tr>
-        <tr><td>A</td><td>Home preset (hold LB)</td></tr>
+        <tr><td>A</td><td>Home preset (LB + RB + A)</td></tr>
         <tr><td>B</td><td>Move to Compact, then release (hold LB)</td></tr>
         <tr><td>X</td><td>Hold pose (hold LB)</td></tr>
         <tr><td>Back / Start</td><td>Quit the teleop script</td></tr>

@@ -94,7 +94,7 @@ Options:
 | D-pad ← / → | `wrist_roll` |
 | Right trigger | tap to toggle gripper open/closed (hold LB) |
 | LB (hold) | deadman — no motion is sent while released |
-| A | Home preset (hold LB) |
+| A | Home preset (LB + RB + A) |
 | B | Move to Compact, then release (hold LB) |
 | X | Hold pose (hold LB) |
 | Back / Start | quit |

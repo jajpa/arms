@@ -330,7 +330,7 @@ Options: `--device /dev/input/eventN`, `--speed 35` (deg/s), `--deadzone 0.12`,
 | D-pad left/right | wrist_roll |
 | Right trigger | tap to toggle gripper open/closed (hold LB) |
 | LB (hold) | deadman — no motion is sent unless held |
-| A | home pose (hold LB) |
+| A | home pose (LB + RB + A) |
 | B | move to Compact, then release (hold LB) |
 | X | hold pose (hold LB) |
 | Back / Start | quit |

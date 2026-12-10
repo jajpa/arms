@@ -406,7 +406,7 @@ def run(args) -> int:
     dev = open_gamepad(args.device)
     print(f"Controller: {dev.name} ({dev.path})")
     print(f"Arm console: {args.url}  speed={args.speed:.0f} deg/s  deadzone={DEADZONE:.2f}")
-    print("Hold LB for motion. A=home  B=relax  X=hold  Start/Back=quit")
+    print("Hold LB for motion. A=home (LB+RB)  B=Compact+release  X=hold  Start/Back=quit")
 
     pad = Pad(dev)
     last = time.monotonic()
