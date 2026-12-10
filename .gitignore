@@ -4,3 +4,4 @@ __pycache__/
 .calibration/
 config/calibration/*.bak-*
 config/calibration/limits_tested.json
+config/calibration/manual_limits.json

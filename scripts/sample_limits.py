@@ -51,6 +51,8 @@ def main() -> int:
     ap.add_argument("--baud", type=int, default=1_000_000)
     ap.add_argument("--joint", default="shoulder_lift", choices=list(JOINTS))
     ap.add_argument("--seconds", type=float, default=120.0)
+    ap.add_argument("--start-on-motion", type=int, default=0,
+                    help="wait for this many counts of movement before starting the timer")
     ap.add_argument("--rate", type=float, default=30.0)
     ap.add_argument("--out", default="config/calibration/manual_limits.json")
     args = ap.parse_args()
@@ -63,6 +65,21 @@ def main() -> int:
         sys.exit(f"{name} does not answer")
     bus.disable_torque(name)
     print(f"{name}: torque off, sampling {args.seconds:.0f} s. Move it by hand now.", flush=True)
+
+    if args.start_on_motion > 0:
+        first = int(bus.read("Present_Position", name, normalize=False, num_retry=1))
+        print(f"waiting for {args.start_on_motion} counts of movement from raw {first} ...", flush=True)
+        while True:
+            raw = int(bus.read("Present_Position", name, normalize=False, num_retry=1))
+            d = raw - first
+            if d > ENC // 2:
+                d -= ENC
+            elif d < -(ENC // 2):
+                d += ENC
+            if abs(d) >= args.start_on_motion:
+                break
+            time.sleep(1 / args.rate)
+        print("movement detected; timer starts now.", flush=True)
 
     last_raw = None
     last_u = None
