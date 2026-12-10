@@ -55,11 +55,12 @@ JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_ro
 ARM_JOINTS = JOINTS[:-1]
 
 # axis -> joint, with the sign that makes "up / right" positive in joint space
+# (inverted on both sticks: pushing up/right now drives negative joint motion)
 STICK_MAP = {
-    "ABS_X": ("shoulder_pan", 1.0),
-    "ABS_Y": ("shoulder_lift", -1.0),   # Linux reports up as negative
-    "ABS_RY": ("elbow_flex", -1.0),
-    "ABS_RX": ("wrist_flex", 1.0),
+    "ABS_X": ("shoulder_pan", -1.0),
+    "ABS_Y": ("shoulder_lift", 1.0),    # Linux reports up as negative
+    "ABS_RY": ("elbow_flex", 1.0),
+    "ABS_RX": ("wrist_flex", -1.0),
 }
 HAT_X_JOINT = "wrist_roll"
 

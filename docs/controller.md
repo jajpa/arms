@@ -88,8 +88,8 @@ Options:
 | Input | Action |
 |---|---|
 | Left stick X | `shoulder_pan` |
-| Left stick Y | `shoulder_lift` (up = raise) |
-| Right stick Y | `elbow_flex` |
+| Left stick Y | `shoulder_lift` (inverted: up = lower) |
+| Right stick Y | `elbow_flex` (inverted) |
 | Right stick X | `wrist_flex` |
 | D-pad ← / → | `wrist_roll` |
 | Right trigger | tap to toggle gripper open/closed (hold LB) |

@@ -324,8 +324,8 @@ Options: `--device /dev/input/eventN`, `--speed 35` (deg/s), `--deadzone 0.12`,
 | Input | Action |
 |-------|--------|
 | Left stick X | shoulder_pan |
-| Left stick Y | shoulder_lift (up = raise) |
-| Right stick Y | elbow_flex |
+| Left stick Y | shoulder_lift (inverted: up = lower) |
+| Right stick Y | elbow_flex (inverted) |
 | Right stick X | wrist_flex |
 | D-pad left/right | wrist_roll |
 | Right trigger | tap to toggle gripper open/closed (hold LB) |

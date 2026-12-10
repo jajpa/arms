@@ -1756,8 +1756,10 @@ CONTROLLER_HTML = r"""<!doctype html>
 
   function render(p) {
     const st = p.sticks || {};
-    place("#dot-left", st.shoulder_pan || 0, st.shoulder_lift || 0);
-    place("#dot-right", st.wrist_flex || 0, st.elbow_flex || 0);
+    // STICK_MAP is inverted on both sticks; negate here so the dots still show
+    // the physical stick direction while the arm moves the opposite way.
+    place("#dot-left", -(st.shoulder_pan || 0), -(st.shoulder_lift || 0));
+    place("#dot-right", -(st.wrist_flex || 0), -(st.elbow_flex || 0));
 
     const lt = clamp01(p.trigger_left), rt = clamp01(p.trigger);
     $("#lt-bar").style.width = (lt * 100) + "%";
