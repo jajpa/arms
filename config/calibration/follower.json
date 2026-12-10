@@ -3,8 +3,8 @@
         "id": 1,
         "drive_mode": 0,
         "homing_offset": 402,
-        "range_min": 765,
-        "range_max": 3497
+        "range_min": 766,
+        "range_max": 3467
     },
     "shoulder_lift": {
         "id": 2,
@@ -24,8 +24,8 @@
         "id": 4,
         "drive_mode": 0,
         "homing_offset": 1804,
-        "range_min": 776,
-        "range_max": 3112
+        "range_min": 745,
+        "range_max": 3127
     },
     "wrist_roll": {
         "id": 5,

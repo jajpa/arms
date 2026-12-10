@@ -208,6 +208,9 @@ def test_motors(args, params: Params) -> dict:
                 continue
             print(f"  model {model}")
             probe = Probe(bus, name, params)
+            if args.free_limits:
+                bus.write("Min_Position_Limit", name, 0, normalize=False)
+                bus.write("Max_Position_Limit", name, ENCODER_MAX, normalize=False)
             try:
                 bus.enable_torque(name, num_retry=2)
                 start = int(probe._read("Present_Position"))
@@ -229,10 +232,11 @@ def test_motors(args, params: Params) -> dict:
                 results[name] = {"id": motor_id, "error": f"{type(exc).__name__}: {exc}"}
                 continue
             finally:
-                try:
-                    bus.disable_torque(name)
-                except Exception:
-                    pass
+                if not args.keep_torque:
+                    try:
+                        bus.disable_torque(name)
+                    except Exception:
+                        pass
 
             lo_end, hi_end = low["end"], high["end"]
             raw_min, raw_max = sorted((lo_end, hi_end))
@@ -258,10 +262,14 @@ def test_motors(args, params: Params) -> dict:
                     probe._write(record["center"])
                     time.sleep(0.6)
                 finally:
-                    try:
-                        bus.disable_torque(name)
-                    except Exception:
-                        pass
+                    if not args.keep_torque:
+                        try:
+                            bus.disable_torque(name)
+                        except Exception:
+                            pass
+                if args.apply:
+                    bus.write("Min_Position_Limit", name, raw_min, normalize=False)
+                    bus.write("Max_Position_Limit", name, raw_max, normalize=False)
     finally:
         try:
             bus.disconnect(disable_torque=False)
@@ -365,6 +373,10 @@ def main() -> int:
     parser.add_argument("--out", default="config/calibration/limits_tested.json")
     parser.add_argument("--calibration", default=CFG["calibration_file"])
     parser.add_argument("--apply", action="store_true", help="write ranges into the calibration JSON")
+    parser.add_argument("--free-limits", action="store_true",
+                        help="widen the servo position limits before probing (keeps the offset)")
+    parser.add_argument("--keep-torque", action="store_true",
+                        help="leave each tested joint energized at the end")
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args()
 
