@@ -372,6 +372,7 @@ def get_state():
         "id": ARM_ID,
         "torque_on": False,
         "moving": move_state["running"],
+        "pad": get_pad_state(),
         "error": None,
         "joints": [],
         "presets": PRESETS,
@@ -737,6 +738,8 @@ INDEX_HTML = r"""<!doctype html>
     border-radius: 999px; font-size: 12px; font-weight: 500;
     border: 1px solid var(--border); background: var(--card); color: var(--muted-foreground);
   }
+  a.pill { text-decoration: none; }
+  a.pill:hover { border-color: #3f3f46; color: var(--foreground); }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: #71717a; }
   .pill.on { color: #34d399; border-color: rgba(52,211,153,.3); }
   .pill.on .dot { background: #34d399; }
@@ -829,6 +832,7 @@ INDEX_HTML = r"""<!doctype html>
     <h1>SO-101 <span>Follower Console</span></h1>
     <div id="status" class="pill off"><span class="dot"></span><span id="status-text">connecting</span></div>
     <div id="torque-pill" class="pill off"><span class="dot"></span><span>torque</span></div>
+    <a id="pad-pill" class="pill off" href="/controller" target="_blank" rel="noopener" title="Controller"><span class="dot"></span><span id="pad-text">no pad</span></a>
     <span class="spacer"></span>
     <button onclick="window.open('/controller','_blank','noopener')">Controller</button>
     <button id="reconnect">Reconnect</button>
@@ -1060,6 +1064,15 @@ async function pollState() {
       pb.style.display = "none";
     }
     $("torque-pill").classList.toggle("on", !!s.torque_on); $("torque-pill").classList.toggle("off", !s.torque_on);
+    const pad = s.pad || {};
+    const padFresh = !!pad.connected && (pad.age == null || pad.age < 1.0);
+    const padPill = $("pad-pill");
+    padPill.classList.toggle("on", padFresh);
+    padPill.classList.toggle("off", !padFresh);
+    padPill.title = pad.name ? `${pad.name}${padFresh ? "" : " (stale)"}` : (pad.error || "no controller");
+    $("pad-text").textContent = padFresh
+      ? ((pad.name || "").includes("Xbox") ? "Xbox controller" : (pad.name || "controller"))
+      : (pad.connected ? "pad stale" : "no pad");
     $("move-status").textContent = s.moving ? "moving…" : "idle";
     if (!joints.length && s.joints.length) { buildJoints(s.joints); buildPresets(s.presets); }
     s.joints.forEach(j => {
