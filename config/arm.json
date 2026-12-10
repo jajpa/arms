@@ -27,12 +27,8 @@
     },
     "presets": {
         "Home": {
-            "shoulder_pan": 0, "shoulder_lift": 0, "elbow_flex": 0,
-            "wrist_flex": 0, "wrist_roll": 0, "gripper": 50
-        },
-        "Compact": {
-            "shoulder_pan": 0, "shoulder_lift": -25, "elbow_flex": 65,
-            "wrist_flex": -40, "wrist_roll": 0, "gripper": 80
+            "shoulder_pan": -0.31, "shoulder_lift": -103.69, "elbow_flex": 96.7,
+            "wrist_flex": 58.55, "wrist_roll": 0.09, "gripper": 0.85
         },
         "Extended": {
             "shoulder_pan": 0, "shoulder_lift": 25, "elbow_flex": -55,

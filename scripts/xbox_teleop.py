@@ -69,6 +69,7 @@ BUTTONS = {
     "BTN_SOUTH": "home",
     "BTN_EAST": "relax",
     "BTN_WEST": "hold",
+    "BTN_NORTH": "y",
     "BTN_TR": "rb",
     "BTN_START": "quit",
     "BTN_SELECT": "quit",
@@ -76,11 +77,6 @@ BUTTONS = {
 
 DEFAULT_LIMITS = {name: (-90.0, 90.0) for name in ARM_JOINTS}
 DEFAULT_LIMITS["gripper"] = (0.0, 100.0)
-
-# Design rule: lowering shoulder_lift with the elbow near a limit jams the arm
-# against its own links. Keep the elbow near mid-range before moving the
-# shoulder down.
-ELBOW_MID_DEG = 30.0
 
 
 # --------------------------------------------------------------------------- #
@@ -120,7 +116,6 @@ def step_targets(
     dt: float,
     speed: float,
     deadman: bool,
-    elbow_mid: bool = True,
 ) -> dict[str, float]:
     """Advance joint targets by one tick.
 
@@ -133,8 +128,6 @@ def step_targets(
         return out
     for joint, command in sticks.items():
         if joint not in limits:
-            continue
-        if joint == "shoulder_lift" and command < 0 and not elbow_mid:
             continue
         lo, hi = limits[joint]
         out[joint] = clamp(out.get(joint, 0.0) + command * speed * dt, (lo, hi))
@@ -406,7 +399,7 @@ def run(args) -> int:
     dev = open_gamepad(args.device)
     print(f"Controller: {dev.name} ({dev.path})")
     print(f"Arm console: {args.url}  speed={args.speed:.0f} deg/s  deadzone={DEADZONE:.2f}")
-    print("Hold LB for motion. A=home (LB+RB)  B=Compact+release  X=hold  Start/Back=quit")
+    print("Hold LB for motion. A=home (LB+RB)  B=Home+release  X=hold  Start/Back=quit")
 
     pad = Pad(dev)
     last = time.monotonic()
@@ -414,7 +407,6 @@ def run(args) -> int:
     last_refresh = 0.0
     last_status = 0.0
     last_log = 0.0
-    last_warn = 0.0
     last_torque_warn = 0.0
     error_shown = False
     released: set[str] = set()
@@ -500,9 +492,9 @@ def run(args) -> int:
             if "relax" in pad_state.pressed:
                 pad_state.pressed.discard("relax")
                 if not pad_state.deadman:
-                    print("\nHold LB to move to Compact and release.")
+                    print("\nHold LB to move to Home and release.")
                 else:
-                    print("\nCompact, then release.")
+                    print("\nHome, then release.")
                     if not args.dry_run:
                         send(lambda: console.action("/api/relax", timeout=12.0), "Release")
             if "hold" in pad_state.pressed:
@@ -514,6 +506,14 @@ def run(args) -> int:
                     if not args.dry_run:
                         send(lambda: console.action("/api/hold"), "Hold")
                         console_torque = True
+            if "y" in pad_state.pressed:
+                pad_state.pressed.discard("y")
+                if not pad_state.deadman:
+                    print("\nHold LB + Y to center the elbow.")
+                else:
+                    print("\nCenter elbow (0 deg).")
+                    if not args.dry_run:
+                        send(lambda: console.go({"elbow_flex": 0.0}, 1.5), "Center elbow")
             if "home" in pad_state.pressed:
                 pad_state.pressed.discard("home")
                 if not pad_state.deadman:
@@ -572,17 +572,10 @@ def run(args) -> int:
                         and abs(targets[joint] - live[joint]) > 8.0):
                     targets[joint] = live[joint]
             before = dict(targets)
-            elbow = live.get("elbow_flex")
-            elbow_mid = elbow is None or abs(elbow) <= ELBOW_MID_DEG
             targets = step_targets(
                 targets, sticks, gripper_target, limits, dt, args.speed,
-                pad_state.deadman, elbow_mid,
+                pad_state.deadman,
             )
-            if (pad_state.deadman and sticks.get("shoulder_lift", 0.0) < -0.1
-                    and not elbow_mid and now - last_warn > 2.0):
-                last_warn = now
-                print(f"\nElbow at {elbow:+.0f} deg — move it toward 0 "
-                      f"(|x| <= {ELBOW_MID_DEG:.0f}) before lowering the shoulder.")
 
             if pad_state.deadman and changed_enough(before, targets):
                 if args.dry_run:
@@ -650,15 +643,12 @@ def selftest() -> None:
     assert step_targets({"gripper": 0.0}, {}, 50.0, limits, 0.1, 30, True)["gripper"] == 50.0
     assert step_targets({"gripper": 50.0}, {}, 100.0, limits, 0.1, 30, True)["gripper"] == 100.0
 
-    # Lowering the shoulder is blocked while the elbow is away from mid; raising
-    # it is always allowed.
+    # Both shoulder directions integrate; the stick sign picks the direction.
     lift_limits = {"shoulder_lift": (-90.0, 90.0)}
     assert step_targets({"shoulder_lift": 0.0}, {"shoulder_lift": -1.0}, 0.0,
-                        lift_limits, 1.0, 30, True, False)["shoulder_lift"] == 0.0
+                        lift_limits, 1.0, 30, True)["shoulder_lift"] == -30.0
     assert step_targets({"shoulder_lift": 0.0}, {"shoulder_lift": 1.0}, 0.0,
-                        lift_limits, 1.0, 30, True, False)["shoulder_lift"] == 30.0
-    assert step_targets({"shoulder_lift": 0.0}, {"shoulder_lift": -1.0}, 0.0,
-                        lift_limits, 1.0, 30, True, True)["shoulder_lift"] == -30.0
+                        lift_limits, 1.0, 30, True)["shoulder_lift"] == 30.0
     assert changed_enough(t, moved)
     assert not changed_enough(t, dict(t))
     print("selftest OK")

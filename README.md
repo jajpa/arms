@@ -218,11 +218,11 @@ timestamped backup.
 
 **Design rule:** keep `elbow_flex` near 0° (mid-range) before lowering
 `shoulder_lift`. With the elbow at a limit the forearm jams against the arm or
-table. The Xbox teleop now refuses shoulder-down commands while
-`|elbow_flex| > 30°`, and the limit test drives the elbow to mid before probing
-the lift. The motorized method needs the joint free of table/arm
-contact; the resulting range is only as large as the space available in the
-current pose.
+table. The teleop no longer blocks shoulder-down commands; use the controller
+page or **LB + Y** to center the elbow first. The limit test drives the elbow to
+mid before probing the lift. The motorized method needs the joint free of
+table/arm contact; the resulting range is only as large as the space available
+in the current pose.
 
 ## 4. Web console
 
@@ -235,7 +235,7 @@ Open **http://127.0.0.1:8765**.
 
 - **Live sliders**: dragging a slider moves that joint immediately (toggle off
   for target-only + `Go`).
-- **Presets**: `Home`, `Compact`, `Extended`, `Reach Left/Right`, `Wave`,
+- **Presets**: `Home`, `Extended`, `Reach Left/Right`, `Wave`,
   `Inspect`, `Gripper Open/Closed` from `config/arm.json`.
 - **Servo health**: per-joint temperature, voltage, load, current, speed,
   torque, moving, decoded status bits.
@@ -331,7 +331,7 @@ Options: `--device /dev/input/eventN`, `--speed 35` (deg/s), `--deadzone 0.12`,
 | Right trigger | tap to toggle gripper open/closed (hold LB) |
 | LB (hold) | deadman — no motion is sent unless held |
 | A | home pose (LB + RB + A) |
-| B | move to Compact, then release (hold LB) |
+| B | move to Home, then release (hold LB) |
 | X | hold pose (hold LB) |
 | Back / Start | quit |
 
