@@ -208,7 +208,12 @@ def test_motors(args, params: Params) -> dict:
                 continue
             print(f"  model {model}")
             probe = Probe(bus, name, params)
+            old_limits = None
             if args.free_limits:
+                old_limits = (
+                    int(bus.read("Min_Position_Limit", name, normalize=False)),
+                    int(bus.read("Max_Position_Limit", name, normalize=False)),
+                )
                 bus.write("Min_Position_Limit", name, 0, normalize=False)
                 bus.write("Max_Position_Limit", name, ENCODER_MAX, normalize=False)
             try:
@@ -230,6 +235,9 @@ def test_motors(args, params: Params) -> dict:
             except Exception as exc:  # noqa: BLE001
                 print(f"  error: {type(exc).__name__}: {exc}")
                 results[name] = {"id": motor_id, "error": f"{type(exc).__name__}: {exc}"}
+                if old_limits:
+                    bus.write("Min_Position_Limit", name, old_limits[0], normalize=False)
+                    bus.write("Max_Position_Limit", name, old_limits[1], normalize=False)
                 continue
             finally:
                 if not args.keep_torque:
@@ -252,6 +260,9 @@ def test_motors(args, params: Params) -> dict:
                 "valid": bool(low["valid"] and high["valid"] and span >= args.min_span),
             }
             results[name] = record
+            if not record["valid"] and old_limits:
+                bus.write("Min_Position_Limit", name, old_limits[0], normalize=False)
+                bus.write("Max_Position_Limit", name, old_limits[1], normalize=False)
             print(f"  range {raw_min}..{raw_max}  span {span} "
                   f"({span * 360.0 / ENCODER_MAX:.1f} deg)  center {record['center']}"
                   f"{'' if record['valid'] else '  [NOT APPLIED]'}\n")
