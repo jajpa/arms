@@ -75,6 +75,11 @@ BUTTONS = {
 DEFAULT_LIMITS = {name: (-90.0, 90.0) for name in ARM_JOINTS}
 DEFAULT_LIMITS["gripper"] = (0.0, 100.0)
 
+# Design rule: lowering shoulder_lift with the elbow near a limit jams the arm
+# against its own links. Keep the elbow near mid-range before moving the
+# shoulder down.
+ELBOW_MID_DEG = 30.0
+
 
 # --------------------------------------------------------------------------- #
 # Pure helpers (unit-tested by --selftest, no hardware needed)
@@ -113,6 +118,7 @@ def step_targets(
     dt: float,
     speed: float,
     deadman: bool,
+    elbow_mid: bool = True,
 ) -> dict[str, float]:
     """Advance joint targets by one tick.
 
@@ -125,6 +131,8 @@ def step_targets(
         return out
     for joint, command in sticks.items():
         if joint not in limits:
+            continue
+        if joint == "shoulder_lift" and command < 0 and not elbow_mid:
             continue
         lo, hi = limits[joint]
         out[joint] = clamp(out.get(joint, 0.0) + command * speed * dt, (lo, hi))
@@ -404,6 +412,7 @@ def run(args) -> int:
     last_refresh = 0.0
     last_status = 0.0
     last_log = 0.0
+    last_warn = 0.0
     error_shown = False
     released: set[str] = set()
     prev_rt = False
@@ -514,9 +523,17 @@ def run(args) -> int:
             sticks = {j: v for j, v in pad_state.sticks.items() if j not in released}
             if HAT_X_JOINT not in released:
                 sticks[HAT_X_JOINT] = pad_state.hat_x
+            elbow = live.get("elbow_flex")
+            elbow_mid = elbow is None or abs(elbow) <= ELBOW_MID_DEG
             targets = step_targets(
-                targets, sticks, gripper_target, limits, dt, args.speed, pad_state.deadman,
+                targets, sticks, gripper_target, limits, dt, args.speed,
+                pad_state.deadman, elbow_mid,
             )
+            if (pad_state.deadman and sticks.get("shoulder_lift", 0.0) < -0.1
+                    and not elbow_mid and now - last_warn > 2.0):
+                last_warn = now
+                print(f"\nElbow at {elbow:+.0f} deg — move it toward 0 "
+                      f"(|x| <= {ELBOW_MID_DEG:.0f}) before lowering the shoulder.")
 
             if pad_state.deadman and changed_enough(before, targets):
                 if args.dry_run:
@@ -577,6 +594,16 @@ def selftest() -> None:
     # Gripper is a latched target, not a trigger position.
     assert step_targets({"gripper": 0.0}, {}, 50.0, limits, 0.1, 30, True)["gripper"] == 50.0
     assert step_targets({"gripper": 50.0}, {}, 100.0, limits, 0.1, 30, True)["gripper"] == 100.0
+
+    # Lowering the shoulder is blocked while the elbow is away from mid; raising
+    # it is always allowed.
+    lift_limits = {"shoulder_lift": (-90.0, 90.0)}
+    assert step_targets({"shoulder_lift": 0.0}, {"shoulder_lift": -1.0}, 0.0,
+                        lift_limits, 1.0, 30, True, False)["shoulder_lift"] == 0.0
+    assert step_targets({"shoulder_lift": 0.0}, {"shoulder_lift": 1.0}, 0.0,
+                        lift_limits, 1.0, 30, True, False)["shoulder_lift"] == 30.0
+    assert step_targets({"shoulder_lift": 0.0}, {"shoulder_lift": -1.0}, 0.0,
+                        lift_limits, 1.0, 30, True, True)["shoulder_lift"] == -30.0
     assert changed_enough(t, moved)
     assert not changed_enough(t, dict(t))
     print("selftest OK")

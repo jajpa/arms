@@ -191,6 +191,18 @@ Pass `--apply` to update `range_min`/`range_max` in the calibration JSON (backup
 kept). Run it only with the arm free to travel; an external contact looks like an
 end.
 
+### Sample a manual range (torque off)
+
+`scripts/sample_limits.py` reads a joint while you move it by hand. It only
+disables torque for that joint and never commands a position:
+
+```bash
+scripts/sample_limits.py --joint shoulder_lift --seconds 120
+```
+
+The report goes to `config/calibration/manual_limits.json`. Use it when a joint
+cannot be driven into its stop safely.
+
 ### Calibrate a replaced joint
 
 ```bash
@@ -202,7 +214,13 @@ scripts/calibrate_joint_manual.py --joint wrist_roll --seconds 45 --apply
 ```
 
 Both write the servo limits and update `config/calibration/follower.json` with a
-timestamped backup. The motorized method needs the joint free of table/arm
+timestamped backup.
+
+**Design rule:** keep `elbow_flex` near 0° (mid-range) before lowering
+`shoulder_lift`. With the elbow at a limit the forearm jams against the arm or
+table. The Xbox teleop now refuses shoulder-down commands while
+`|elbow_flex| > 30°`, and the limit test drives the elbow to mid before probing
+the lift. The motorized method needs the joint free of table/arm
 contact; the resulting range is only as large as the space available in the
 current pose.
 

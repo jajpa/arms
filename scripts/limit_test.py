@@ -51,6 +51,11 @@ JOINTS = {
 ALARM_BITS = 0x04 | 0x08 | 0x20  # temperature / voltage / overload flags
 
 
+def shortest(delta: int) -> int:
+    delta %= 4096
+    return delta - 4096 if delta > 2048 else delta
+
+
 def clamp_raw(value: float) -> int:
     return max(0, min(ENCODER_MAX, int(round(value))))
 
@@ -159,6 +164,41 @@ class Probe:
         }
 
 
+def prepose_elbow(bus) -> bool:
+    """Move elbow_flex to the middle of its calibrated range."""
+    try:
+        cal = json.loads(Path(CFG["calibration_file"]).read_text())["elbow_flex"]
+    except (OSError, KeyError, ValueError) as exc:
+        print(f"  no elbow calibration ({exc}); cannot pre-position")
+        return False
+    mid = (int(cal["range_min"]) + int(cal["range_max"])) // 2
+    name = "elbow_flex"
+    bus.enable_torque(name)
+    pos = int(bus.read("Present_Position", name, normalize=False))
+    print(f"  elbow pre-position: {pos} -> {mid}")
+    stuck = 0
+    for _ in range(600):
+        pos = int(bus.read("Present_Position", name, normalize=False))
+        delta = shortest(mid - pos)
+        if abs(delta) <= 4:
+            break
+        bus.write("Goal_Position", name, (pos + (8 if delta > 0 else -8)) % 4096,
+                  normalize=False)
+        time.sleep(0.06)
+        new = int(bus.read("Present_Position", name, normalize=False))
+        if abs(new - pos) <= 1:
+            stuck += 1
+            if stuck >= 10:
+                print(f"  elbow blocked at {new}; move it by hand")
+                return False
+        else:
+            stuck = 0
+    time.sleep(0.3)
+    final = int(bus.read("Present_Position", name, normalize=False))
+    print(f"  elbow at {final} (mid {mid})")
+    return abs(shortest(mid - final)) <= 30
+
+
 def parse_ids(value: str, names: dict[str, int]) -> list[str]:
     if value in ("all", ""):
         return list(names)
@@ -188,6 +228,9 @@ def test_motors(args, params: Params) -> dict:
                     MotorNormMode.RANGE_0_100 if name == "gripper" else MotorNormMode.DEGREES)
         for name in selected
     }
+    # Probing the shoulder down needs the elbow mid-range (design rule).
+    if "shoulder_lift" in selected and "elbow_flex" not in motors:
+        motors["elbow_flex"] = Motor(3, "sts3215", MotorNormMode.DEGREES)
     bus = SerialMotorsBus(args.port, motors)
     bus.connect(handshake=False)
     bus.set_baudrate(args.baud)
@@ -207,6 +250,11 @@ def test_motors(args, params: Params) -> dict:
                 results[name] = {"id": motor_id, "error": "no response"}
                 continue
             print(f"  model {model}")
+            if name == "shoulder_lift":
+                if not prepose_elbow(bus):
+                    print("  elbow could not reach mid-range; skipping lift\n")
+                    results[name] = {"id": motor_id, "error": "elbow not mid"}
+                    continue
             probe = Probe(bus, name, params)
             old_limits = None
             if args.free_limits:

@@ -10,8 +10,8 @@
         "id": 2,
         "drive_mode": 0,
         "homing_offset": -1189,
-        "range_min": 841,
-        "range_max": 3212
+        "range_min": 850,
+        "range_max": 3209
     },
     "elbow_flex": {
         "id": 3,
