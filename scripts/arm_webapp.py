@@ -24,7 +24,7 @@ from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arm_config import load_config  # noqa: E402
-from xbox_teleop import Pad  # noqa: E402
+from xbox_teleop import ELBOW_MID_DEG, Pad  # noqa: E402
 
 CFG = load_config()
 DEV = CFG["port"]
@@ -373,6 +373,7 @@ def get_state():
         "torque_on": False,
         "moving": move_state["running"],
         "pad": get_pad_state(),
+        "elbow_mid_deg": ELBOW_MID_DEG,
         "error": None,
         "joints": [],
         "presets": PRESETS,
@@ -1668,6 +1669,7 @@ CONTROLLER_HTML = r"""<!doctype html>
     This screen reads the pad directly, so it works whether or not the teleop script is running.
     Motion is only sent by <span class="mono">scripts/xbox_teleop.py</span>, and only while the deadman (LB) is held.
   </div>
+  <div id="lift-banner" class="banner" style="display:none; border-color:rgba(245,158,11,.45); color:#fbbf24"></div>
 
   <div class="grid">
     <div class="card">
@@ -1723,8 +1725,8 @@ CONTROLLER_HTML = r"""<!doctype html>
       <thead><tr><th>Input</th><th>Action</th></tr></thead>
       <tbody>
         <tr><td>Left stick X</td><td>shoulder_pan</td></tr>
-        <tr><td>Left stick Y</td><td>shoulder_lift (up = raise)</td></tr>
-        <tr><td>Right stick Y</td><td>elbow_flex</td></tr>
+        <tr><td>Left stick Y</td><td>shoulder_lift (inverted: up = lower)</td></tr>
+        <tr><td>Right stick Y</td><td>elbow_flex (inverted)</td></tr>
         <tr><td>Right stick X</td><td>wrist_flex</td></tr>
         <tr><td>D-pad ← / →</td><td>wrist_roll</td></tr>
         <tr><td>Right trigger</td><td>tap to toggle gripper open/closed (hold LB)</td></tr>
@@ -1783,6 +1785,28 @@ CONTROLLER_HTML = r"""<!doctype html>
     $("#deadman-hint").textContent = p.deadman ? "motion enabled" : "hold LB to allow motion";
   }
 
+  function jointValue(s, name) {
+    const j = (s.joints || []).find((x) => x.name === name);
+    return j && j.value != null ? j.value : null;
+  }
+
+  function renderLiftGuard(s) {
+    const elbow = jointValue(s, "elbow_flex");
+    const liftJoint = (s.joints || []).find((x) => x.name === "shoulder_lift");
+    const mid = s.elbow_mid_deg == null ? 30 : s.elbow_mid_deg;
+    let msg = "";
+    if (elbow != null && Math.abs(elbow) > mid) {
+      msg = "Shoulder lowering is locked while elbow_flex is " + elbow.toFixed(1) +
+        "° (must be within ±" + mid + "°). Move the elbow toward 0 with the right stick first.";
+    } else if (liftJoint && liftJoint.value != null && liftJoint.value >= liftJoint.hi - 0.2) {
+      msg = "shoulder_lift is at its upper limit (" + liftJoint.value.toFixed(1) + "°).";
+    }
+    const el = $("#lift-banner");
+    if (msg) { el.style.display = "block"; el.textContent = msg; }
+    else { el.style.display = "none"; }
+  }
+
+  let lastStatePoll = 0;
   async function tick() {
     try {
       const r = await fetch("/api/pad", { cache: "no-store" });
@@ -1798,6 +1822,13 @@ CONTROLLER_HTML = r"""<!doctype html>
       const pill = $("#conn");
       pill.className = "pill off";
       $("#conn-text").textContent = "console offline";
+    }
+    if (performance.now() - lastStatePoll > 500) {
+      lastStatePoll = performance.now();
+      try {
+        const sr = await fetch("/api/state", { cache: "no-store" });
+        renderLiftGuard(await sr.json());
+      } catch (e) { /* keep the last hint */ }
     }
     setTimeout(tick, 50);
   }

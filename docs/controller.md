@@ -111,6 +111,10 @@ moves a joint the wrong way, flip its sign there. The `signs` block in
   jump command. The web console also clamps every target to the calibrated
   limits, and its safety monitor can release a joint; released joints are frozen
   at their live position and ignored by the controller.
+- **Elbow-mid guard** — lowering `shoulder_lift` is refused while
+  `|elbow_flex| > 30°`, because the arm can jam its own links in that pose.
+  Raise the shoulder freely, or bring the elbow toward 0 with the right stick
+  first. The `/controller` screen shows this lock when it applies.
 - **Gripper latches** — a tap of RT (with LB held) toggles the gripper fully
   open or fully closed. It stays there until the next tap, so moving the arm
   does not change it.
