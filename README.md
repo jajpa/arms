@@ -331,8 +331,8 @@ Options: `--device /dev/input/eventN`, `--speed 35` (deg/s), `--deadzone 0.12`,
 | Right trigger | tap to toggle gripper open/closed (hold LB) |
 | LB (hold) | deadman — no motion is sent unless held |
 | A | home pose (hold LB) |
-| B | release all joints (limp) |
-| X | hold pose (torque on) |
+| B | move to Compact, then release (hold LB) |
+| X | hold pose (hold LB) |
 | Back / Start | quit |
 
 Releasing the deadman stops commands and the arm holds its pose. Joints that the

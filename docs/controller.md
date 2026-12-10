@@ -95,8 +95,8 @@ Options:
 | Right trigger | tap to toggle gripper open/closed (hold LB) |
 | LB (hold) | deadman — no motion is sent while released |
 | A | Home preset (hold LB) |
-| B | Release all joints (limp) |
-| X | Hold pose (torque on) |
+| B | Move to Compact, then release (hold LB) |
+| X | Hold pose (hold LB) |
 | Back / Start | quit |
 
 Sign conventions live in `STICK_MAP` in `scripts/xbox_teleop.py`. If a stick

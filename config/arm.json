@@ -12,6 +12,7 @@
     "safety": {
         "overload_pct": 80.0,
         "overload_seconds": 10.0,
+        "overload_status_min_load_pct": 50.0,
         "interval": 0.5,
         "collision": {
             "enabled": false,

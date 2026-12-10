@@ -69,6 +69,7 @@ BUTTONS = {
     "BTN_SOUTH": "home",
     "BTN_EAST": "relax",
     "BTN_WEST": "hold",
+    "BTN_TR": "rb",
     "BTN_START": "quit",
     "BTN_SELECT": "quit",
 }
@@ -156,14 +157,14 @@ class Console:
         self.url = url.rstrip("/")
         self.timeout = timeout
 
-    def _request(self, path: str, payload: dict | None = None) -> dict:
+    def _request(self, path: str, payload: dict | None = None, timeout: float | None = None) -> dict:
         data = None
         headers = {}
         if payload is not None:
             data = json.dumps(payload).encode()
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(self.url + path, data=data, headers=headers)
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
             return json.loads(resp.read().decode())
 
     def state(self) -> dict:
@@ -172,8 +173,8 @@ class Console:
     def jog(self, targets: dict[str, float]) -> dict:
         return self._request("/api/jog", {"targets": targets})
 
-    def action(self, path: str) -> dict:
-        return self._request(path, {})
+    def action(self, path: str, timeout: float | None = None) -> dict:
+        return self._request(path, {}, timeout=timeout)
 
     def go(self, targets: dict[str, float], duration: float = 1.5) -> dict:
         return self._request("/api/go", {"targets": targets, "duration": duration})
@@ -414,9 +415,12 @@ def run(args) -> int:
     last_status = 0.0
     last_log = 0.0
     last_warn = 0.0
+    last_torque_warn = 0.0
     error_shown = False
     released: set[str] = set()
     prev_rt = False
+    prev_deadman = False
+    console_torque = True
 
     def send(fn, label: str) -> None:
         """Run a console action without letting an HTTP error kill the loop."""
@@ -469,6 +473,7 @@ def run(args) -> int:
                     live = live_from_state(fresh)
                     presets = fresh.get("presets") or presets
                     released = set(fresh.get("safety", {}).get("released", []))
+                    console_torque = bool(fresh.get("torque_on"))
                     for joint in JOINTS:
                         if joint in live and joint not in targets:
                             targets[joint] = live[joint]
@@ -482,21 +487,39 @@ def run(args) -> int:
                         gripper_target = clamp(gripper_target, limits["gripper"])
                     if "gripper" in released and "gripper" in live:
                         gripper_target = live["gripper"]
+                    # While torque is off (or the deadman is released) nothing
+                    # is being driven, so follow any UI move or gravity settle
+                    # instead of caching a target that would jump when enabled.
+                    if not pad_state.deadman or not console_torque:
+                        for joint in JOINTS:
+                            if joint in live and joint not in released:
+                                targets[joint] = live[joint]
+                        if "gripper" in live and "gripper" not in released:
+                            gripper_target = live["gripper"]
 
             if "relax" in pad_state.pressed:
                 pad_state.pressed.discard("relax")
-                print("\nRelax (limp).")
-                if not args.dry_run:
-                    send(lambda: console.action("/api/relax"), "Relax")
+                if not pad_state.deadman:
+                    print("\nHold LB to move to Compact and release.")
+                else:
+                    print("\nCompact, then release.")
+                    if not args.dry_run:
+                        send(lambda: console.action("/api/relax", timeout=12.0), "Release")
             if "hold" in pad_state.pressed:
                 pad_state.pressed.discard("hold")
-                print("\nHold (torque on).")
-                if not args.dry_run:
-                    send(lambda: console.action("/api/hold"), "Hold")
+                if not pad_state.deadman:
+                    print("\nHold LB to hold the pose.")
+                else:
+                    print("\nHold (torque on).")
+                    if not args.dry_run:
+                        send(lambda: console.action("/api/hold"), "Hold")
+                        console_torque = True
             if "home" in pad_state.pressed:
                 pad_state.pressed.discard("home")
                 if not pad_state.deadman:
-                    print("\nHold LB to send the home command.")
+                    print("\nHold LB + RB + A for Home.")
+                elif not pad_state.buttons.get("rb"):
+                    print("\nHold RB as well: LB + RB + A for Home.")
                 else:
                     home_pose = next(
                         (pose for name, pose in presets.items() if str(name).lower() == "home"),
@@ -520,10 +543,35 @@ def run(args) -> int:
                     print("\nGripper " + ("open." if gripper_target == g_hi else "closed."))
             prev_rt = rt_down
 
-            before = dict(targets)
+            # On the deadman press, re-read the live pose so the first command
+            # cannot jump to a target cached before a UI move.
+            if pad_state.deadman and not prev_deadman:
+                fresh = None
+                if not args.dry_run:
+                    try:
+                        fresh = console.state()
+                    except (urllib.error.URLError, OSError):
+                        fresh = None
+                snap = live_from_state(fresh) if fresh else live
+                for joint in JOINTS:
+                    if joint in snap and joint not in released:
+                        targets[joint] = snap[joint]
+                if "gripper" in snap and "gripper" not in released:
+                    gripper_target = snap["gripper"]
+            prev_deadman = pad_state.deadman
+
             sticks = {j: v for j, v in pad_state.sticks.items() if j not in released}
             if HAT_X_JOINT not in released:
                 sticks[HAT_X_JOINT] = pad_state.hat_x
+            # A joint with a centered stick whose target is far from its live
+            # position was moved elsewhere (UI or gravity); follow live rather
+            # than jumping the arm back to a stale target.
+            for joint in JOINTS:
+                if (joint in live and joint in targets and joint not in released
+                        and abs(sticks.get(joint, 0.0)) < 0.05
+                        and abs(targets[joint] - live[joint]) > 8.0):
+                    targets[joint] = live[joint]
+            before = dict(targets)
             elbow = live.get("elbow_flex")
             elbow_mid = elbow is None or abs(elbow) <= ELBOW_MID_DEG
             targets = step_targets(
@@ -542,6 +590,10 @@ def run(args) -> int:
                         last_status = now
                         shown = " ".join(f"{j}={targets[j]:.1f}" for j in JOINTS if j in targets)
                         print("\r" + shown, end="", flush=True)
+                elif not console_torque:
+                    if now - last_torque_warn > 2.0:
+                        last_torque_warn = now
+                        print("\nTorque is off — hold LB and press X to hold before moving.")
                 elif now - last_post > 1.0 / 25.0:
                     last_post = now
                     payload = {j: round(v, 2) for j, v in targets.items()}
@@ -553,6 +605,8 @@ def run(args) -> int:
                                 f"{j}={payload[j]:.1f}" for j in JOINTS if j in payload
                             ), flush=True)
                     except urllib.error.HTTPError as exc:
+                        if exc.code == 409:
+                            console_torque = False
                         if not error_shown:
                             print(f"\nJog rejected ({exc.code}): {exc.read().decode(errors='replace')}")
                             error_shown = True

@@ -40,6 +40,7 @@ VENDOR_DIR = Path(__file__).resolve().parent / "vendor"
 
 OVERLOAD_PCT = float(CFG["safety"]["overload_pct"])
 OVERLOAD_SECONDS = float(CFG["safety"]["overload_seconds"])
+OVERLOAD_STATUS_MIN_LOAD_PCT = float(CFG["safety"].get("overload_status_min_load_pct", 50.0))
 SAFETY_INTERVAL = float(CFG["safety"]["interval"])
 
 COLLISION = CFG["safety"].get("collision", {})
@@ -51,6 +52,12 @@ COLLISION_INTERVAL = float(COLLISION.get("interval", 0.05))
 COLLISION_ACTIVE_SECONDS = float(COLLISION.get("active_seconds", 0.3))
 COLLISION_BACKOFF_DEG = float(COLLISION.get("backoff_deg", 2.0))
 COLLISION_GRIPPER = bool(COLLISION.get("gripper", False))
+
+# Manual release: move to Compact first, then drop torque. Safety releases and
+# /api/stop stay immediate.
+RELEASE_TOLERANCE_DEG = 4.0
+RELEASE_MOVE_SECONDS = 1.5
+RELEASE_TIMEOUT_SECONDS = 8.0
 
 BODY = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
 JOINTS = BODY + ["gripper"]
@@ -298,6 +305,28 @@ def disable_all(r):
         r.bus.disable_torque()
 
 
+def hold_pose(r):
+    """Set every goal to the present position, then enable torque.
+
+    A servo keeps its last Goal_Position while torque is off. Re-enabling at a
+    stale goal makes the arm jump, so re-energizing always holds where it is.
+    """
+    if r is None:
+        return
+    available = list(getattr(r, "available", JOINTS))
+    if not available:
+        return
+    with robot_lock:
+        try:
+            pos = r.bus.sync_read("present_position", available, normalize=False)
+            goals = {j: int(pos[j]) for j in available if pos.get(j) is not None}
+            if goals:
+                r.bus.sync_write("goal_position", goals, normalize=False)
+        except Exception as e:  # noqa: BLE001
+            print(f"[hold] could not stage present pose: {e}", flush=True)
+        enable_all(r)
+
+
 def connect():
     """Connect all six joints, or fall back to a partial bus for whatever answers."""
     global robot, torque_on
@@ -529,6 +558,49 @@ def clear_collision():
     load_baseline.clear()
 
 
+def pose_reached(pose, tolerance=RELEASE_TOLERANCE_DEG):
+    r = robot
+    if r is None:
+        return False
+    try:
+        with robot_lock:
+            obs = r.get_observation()
+    except Exception:  # noqa: BLE001
+        return False
+    for joint, want in pose.items():
+        cur = obs.get(f"{joint}.pos")
+        if cur is None or abs(float(cur) - float(want)) > tolerance:
+            return False
+    return True
+
+
+def release_arm():
+    """Manual release: move to Compact first, then disable torque."""
+    global torque_on
+    limits = get_limits()
+    compact = PRESETS.get("Compact")
+    if robot is not None and compact and limits:
+        targets = {
+            j: collision_clamp(j, clamp(j, v, limits))
+            for j, v in compact.items()
+            if j in limits
+        }
+        if targets and not pose_reached(targets):
+            if move_state["running"]:
+                move_state["stop"] = True
+                deadline = time.monotonic() + 2.0
+                while move_state["running"] and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            if start_move(targets, RELEASE_MOVE_SECONDS):
+                deadline = time.monotonic() + RELEASE_TIMEOUT_SECONDS
+                while move_state["running"] and time.monotonic() < deadline:
+                    time.sleep(0.05)
+    if robot is not None:
+        with robot_lock:
+            disable_all(robot)
+            torque_on = False
+
+
 def collision_clamp(joint, value):
     """Block travel further into a contacted direction; reverse is always free."""
     block = collision_state["blocked"].get(joint)
@@ -650,6 +722,18 @@ def collision_loop():
         time.sleep(COLLISION_INTERVAL)
 
 
+def overloaded(load, status, torque):
+    """Load/alarm test; the servo's overload flag alone is not enough."""
+    return bool(torque) and bool(
+        load >= OVERLOAD_PCT * 10
+        or (status & (0x04 | 0x08))  # temperature / current
+        or (
+            (status & 0x20)  # servo overload flag
+            and load >= OVERLOAD_STATUS_MIN_LOAD_PCT * 10
+        )
+    )
+
+
 def safety_loop():
     """Release a single joint if it stays overloaded for OVERLOAD_SECONDS."""
     global torque_on
@@ -671,10 +755,8 @@ def safety_loop():
                         load = abs(loads.get(joint) or 0)
                         status = statuses.get(joint) or 0
                         torque = torques.get(joint) or 0
-                        overloaded = bool(torque) and (
-                            load >= OVERLOAD_PCT * 10 or (status & (0x04 | 0x08 | 0x20))
-                        )
-                        if not overloaded:
+                        overloaded_now = overloaded(load, status, torque)
+                        if not overloaded_now:
                             overload_since.pop(joint, None)
                             continue
                         started = overload_since.setdefault(joint, now)
@@ -851,7 +933,7 @@ INDEX_HTML = r"""<!doctype html>
   <div id="safety-banner" class="banner" style="display:none; border-color:rgba(248,113,113,.5); background:rgba(248,113,113,.08); color:var(--destructive)"></div>
   <div id="contact-banner" class="banner" style="display:none; border-color:rgba(245,158,11,.5); background:rgba(245,158,11,.08); color:#fbbf24"></div>
 
-  <div class="banner">The arm holds its pose while torque is on. Before moving, ensure the workspace is clear and the arm can travel without obstruction. <b>Release</b> makes all joints limp. Sliders set <b>targets</b>; the large joint value is the <b>live</b> position. When contact detection is enabled, a servo whose load spikes above its free-motion level stops at contact and refuses to push further in that direction.</div>
+  <div class="banner">The arm holds its pose while torque is on. Before moving, ensure the workspace is clear and the arm can travel without obstruction. <b>Release</b> moves to <b>Compact</b>, then makes all joints limp. Sliders set <b>targets</b>; the large joint value is the <b>live</b> position. When contact detection is enabled, a servo whose load spikes above its free-motion level stops at contact and refuses to push further in that direction.</div>
 
   <div class="section">
     <div class="section-head"><h2>Control</h2><span class="muted">targets, presets, and per-joint moves</span></div>
@@ -1732,8 +1814,8 @@ CONTROLLER_HTML = r"""<!doctype html>
         <tr><td>Right trigger</td><td>tap to toggle gripper open/closed (hold LB)</td></tr>
         <tr><td>LB (hold)</td><td>deadman — no motion is sent while released</td></tr>
         <tr><td>A</td><td>Home preset (hold LB)</td></tr>
-        <tr><td>B</td><td>Release all joints (limp)</td></tr>
-        <tr><td>X</td><td>Hold pose (torque on)</td></tr>
+        <tr><td>B</td><td>Move to Compact, then release (hold LB)</td></tr>
+        <tr><td>X</td><td>Hold pose (hold LB)</td></tr>
         <tr><td>Back / Start</td><td>Quit the teleop script</td></tr>
       </tbody>
     </table>
@@ -1945,11 +2027,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not targets:
                     self._send_json({"error": "no valid joint targets"}, 409)
                     return
+                if not torque_on:
+                    # Never re-energize from a jog: the servo would jump to a
+                    # stale goal. Hold first, which stages the present pose.
+                    self._send_json({"error": "torque off; press Hold"}, 409)
+                    return
                 move_state["stop"] = True
                 with robot_lock:
-                    if not torque_on:
-                        enable_all(robot)
-                        torque_on = True
                     robot.send_action({f"{j}.pos": v for j, v in targets.items()})
                 stamp = time.monotonic()
                 for joint in targets:
@@ -1966,15 +2050,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(get_state())
                 return
             if self.path == "/api/hold":
-                with robot_lock:
-                    enable_all(robot)
-                    torque_on = True
+                hold_pose(robot)
+                torque_on = True
                 self._send_json(get_state())
                 return
             if self.path == "/api/relax":
-                with robot_lock:
-                    disable_all(robot)
-                    torque_on = False
+                release_arm()
                 self._send_json(get_state())
                 return
             if self.path == "/api/stop":

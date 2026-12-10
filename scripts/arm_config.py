@@ -24,6 +24,7 @@ def load_config():
     data.setdefault("safety", {})
     data["safety"].setdefault("overload_pct", 80.0)
     data["safety"].setdefault("overload_seconds", 10.0)
+    data["safety"].setdefault("overload_status_min_load_pct", 50.0)
     data["safety"].setdefault("interval", 0.5)
     data["safety"].setdefault("collision", {})
     collision = data["safety"]["collision"]
