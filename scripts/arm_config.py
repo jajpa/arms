@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config" / "arm.json"
+REPLAYS_PATH = ROOT / "config" / "replays.json"
 
 
 def load_config():
@@ -37,3 +38,17 @@ def load_config():
     collision.setdefault("backoff_deg", 2.0)
     collision.setdefault("gripper", False)
     return data
+
+
+def load_replays():
+    if not REPLAYS_PATH.is_file():
+        return []
+    data = json.loads(REPLAYS_PATH.read_text())
+    return data if isinstance(data, list) else []
+
+
+def save_replays(replays):
+    REPLAYS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = REPLAYS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(replays, indent=2) + "\n")
+    tmp.replace(REPLAYS_PATH)

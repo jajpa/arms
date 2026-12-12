@@ -1,0 +1,1070 @@
+[
+  {
+    "name": "DUM-E: Speaking",
+    "description": "Lifts up tall, faces forward, and chatters the gripper in varied syllables with subtle wrist nods as if talking.",
+    "steps": [
+      {
+        "label": "Lift up to face you",
+        "duration": 1.4,
+        "pause": 0.2,
+        "targets": {
+          "shoulder_pan": 0,
+          "shoulder_lift": -10,
+          "elbow_flex": -15,
+          "wrist_flex": 25,
+          "wrist_roll": 0,
+          "gripper": 10
+        }
+      },
+      {
+        "label": "Syllable 1 (open)",
+        "duration": 0.22,
+        "pause": 0.04,
+        "targets": {
+          "gripper": 78,
+          "wrist_flex": 18
+        }
+      },
+      {
+        "label": "Syllable 1 (close)",
+        "duration": 0.18,
+        "pause": 0.04,
+        "targets": {
+          "gripper": 14,
+          "wrist_flex": 26
+        }
+      },
+      {
+        "label": "Syllable 2 (open wide)",
+        "duration": 0.24,
+        "pause": 0.06,
+        "targets": {
+          "gripper": 90,
+          "wrist_flex": 15,
+          "shoulder_pan": 8
+        }
+      },
+      {
+        "label": "Syllable 2 (close)",
+        "duration": 0.18,
+        "pause": 0.03,
+        "targets": {
+          "gripper": 20,
+          "wrist_flex": 25
+        }
+      },
+      {
+        "label": "Quick chatter open",
+        "duration": 0.16,
+        "pause": 0.02,
+        "targets": {
+          "gripper": 68,
+          "wrist_flex": 20
+        }
+      },
+      {
+        "label": "Quick chatter close",
+        "duration": 0.16,
+        "pause": 0.08,
+        "targets": {
+          "gripper": 12,
+          "wrist_flex": 28,
+          "shoulder_pan": -6
+        }
+      },
+      {
+        "label": "Emphatic point (open)",
+        "duration": 0.28,
+        "pause": 0.1,
+        "targets": {
+          "gripper": 88,
+          "wrist_flex": 12,
+          "wrist_roll": 18
+        }
+      },
+      {
+        "label": "Finish sentence",
+        "duration": 0.35,
+        "pause": 0.15,
+        "targets": {
+          "gripper": 15,
+          "wrist_flex": 24,
+          "wrist_roll": 0,
+          "shoulder_pan": 0
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Curious Look Around",
+    "description": "Rises up, scans left and right with playful puppy-like wrist head tilts, and leans in to inspect.",
+    "steps": [
+      {
+        "label": "Stand tall",
+        "duration": 1.3,
+        "pause": 0.15,
+        "targets": {
+          "shoulder_pan": 0,
+          "shoulder_lift": -12,
+          "elbow_flex": -10,
+          "wrist_flex": 22,
+          "wrist_roll": 0,
+          "gripper": 25
+        }
+      },
+      {
+        "label": "Look left",
+        "duration": 0.8,
+        "pause": 0.2,
+        "targets": {
+          "shoulder_pan": 42,
+          "wrist_flex": 18,
+          "wrist_roll": -25
+        }
+      },
+      {
+        "label": "Curious head tilt left",
+        "duration": 0.45,
+        "pause": 0.35,
+        "targets": {
+          "wrist_roll": 35,
+          "gripper": 55
+        }
+      },
+      {
+        "label": "Sweep right",
+        "duration": 1.0,
+        "pause": 0.2,
+        "targets": {
+          "shoulder_pan": -42,
+          "wrist_roll": -30,
+          "gripper": 30
+        }
+      },
+      {
+        "label": "Lean in to inspect",
+        "duration": 0.7,
+        "pause": 0.35,
+        "targets": {
+          "shoulder_lift": 10,
+          "elbow_flex": -28,
+          "wrist_flex": 34,
+          "gripper": 65
+        }
+      },
+      {
+        "label": "Return upright",
+        "duration": 0.9,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_pan": 0,
+          "shoulder_lift": -10,
+          "elbow_flex": -10,
+          "wrist_flex": 22,
+          "wrist_roll": 0,
+          "gripper": 20
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Enthusiastic Nod",
+    "description": "Bobs the wrist and elbow in eager agreement, ending with a happy gripper pop.",
+    "steps": [
+      {
+        "label": "Attention pose",
+        "duration": 1.2,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_pan": 0,
+          "shoulder_lift": -8,
+          "elbow_flex": -15,
+          "wrist_flex": 15,
+          "wrist_roll": 0,
+          "gripper": 15
+        }
+      },
+      {
+        "label": "Nod down 1",
+        "duration": 0.28,
+        "pause": 0.04,
+        "targets": {
+          "wrist_flex": 48,
+          "elbow_flex": -5
+        }
+      },
+      {
+        "label": "Nod up 1",
+        "duration": 0.26,
+        "pause": 0.04,
+        "targets": {
+          "wrist_flex": 8,
+          "elbow_flex": -18
+        }
+      },
+      {
+        "label": "Nod down 2",
+        "duration": 0.26,
+        "pause": 0.04,
+        "targets": {
+          "wrist_flex": 50,
+          "elbow_flex": -4
+        }
+      },
+      {
+        "label": "Nod up 2 + happy chomp",
+        "duration": 0.28,
+        "pause": 0.1,
+        "targets": {
+          "wrist_flex": 10,
+          "elbow_flex": -20,
+          "gripper": 85
+        }
+      },
+      {
+        "label": "Settle",
+        "duration": 0.4,
+        "pause": 0.1,
+        "targets": {
+          "wrist_flex": 20,
+          "elbow_flex": -15,
+          "gripper": 20
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Sad / Scolded",
+    "description": "Droops slowly in shame after getting yelled at by Tony, then cautiously peeks back up.",
+    "steps": [
+      {
+        "label": "Start upright",
+        "duration": 1.1,
+        "pause": 0.15,
+        "targets": {
+          "shoulder_pan": 0,
+          "shoulder_lift": -5,
+          "elbow_flex": -10,
+          "wrist_flex": 20,
+          "wrist_roll": 0,
+          "gripper": 35
+        }
+      },
+      {
+        "label": "Droop head in shame",
+        "duration": 1.3,
+        "pause": 0.4,
+        "targets": {
+          "shoulder_pan": -18,
+          "shoulder_lift": -22,
+          "elbow_flex": 25,
+          "wrist_flex": 68,
+          "wrist_roll": -15,
+          "gripper": 5
+        }
+      },
+      {
+        "label": "Sad little sigh",
+        "duration": 0.9,
+        "pause": 0.5,
+        "targets": {
+          "elbow_flex": 32,
+          "wrist_flex": 72
+        }
+      },
+      {
+        "label": "Cautious peek back up",
+        "duration": 1.1,
+        "pause": 0.2,
+        "targets": {
+          "shoulder_pan": 0,
+          "shoulder_lift": -12,
+          "elbow_flex": 0,
+          "wrist_flex": 28,
+          "wrist_roll": 12,
+          "gripper": 30
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Excited Wave",
+    "description": "Reaches high with an open gripper and waves side to side to greet you.",
+    "steps": [
+      {
+        "label": "Raise arm high",
+        "duration": 1.3,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_pan": 0,
+          "shoulder_lift": 15,
+          "elbow_flex": -38,
+          "wrist_flex": 30,
+          "wrist_roll": 0,
+          "gripper": 92
+        }
+      },
+      {
+        "label": "Wave right",
+        "duration": 0.35,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": -22,
+          "wrist_roll": 55
+        }
+      },
+      {
+        "label": "Wave left",
+        "duration": 0.38,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": 22,
+          "wrist_roll": -55
+        }
+      },
+      {
+        "label": "Wave right 2",
+        "duration": 0.38,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": -22,
+          "wrist_roll": 55
+        }
+      },
+      {
+        "label": "Wave left 2",
+        "duration": 0.38,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": 22,
+          "wrist_roll": -55
+        }
+      },
+      {
+        "label": "Center and lower slightly",
+        "duration": 0.7,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_pan": 0,
+          "shoulder_lift": 0,
+          "elbow_flex": -15,
+          "wrist_roll": 0,
+          "gripper": 35
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Fire Extinguisher Alert",
+    "description": "Snaps to attention, scans for smoke, and blasts imaginary foam forward.",
+    "steps": [
+      {
+        "label": "Alert snap up",
+        "duration": 0.9,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_pan": 0,
+          "shoulder_lift": -5,
+          "elbow_flex": -20,
+          "wrist_flex": 20,
+          "wrist_roll": 0,
+          "gripper": 20
+        }
+      },
+      {
+        "label": "Quick scan left",
+        "duration": 0.45,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_pan": 48,
+          "wrist_flex": 15
+        }
+      },
+      {
+        "label": "Quick scan right",
+        "duration": 0.55,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_pan": -48,
+          "wrist_flex": 15
+        }
+      },
+      {
+        "label": "Lock on target",
+        "duration": 0.5,
+        "pause": 0.15,
+        "targets": {
+          "shoulder_pan": 0,
+          "shoulder_lift": 18,
+          "elbow_flex": -40,
+          "wrist_flex": 25,
+          "gripper": 15
+        }
+      },
+      {
+        "label": "Spray burst 1",
+        "duration": 0.2,
+        "pause": 0.05,
+        "targets": {
+          "gripper": 92,
+          "shoulder_pan": 12
+        }
+      },
+      {
+        "label": "Spray burst 2",
+        "duration": 0.22,
+        "pause": 0.05,
+        "targets": {
+          "gripper": 35,
+          "shoulder_pan": -12
+        }
+      },
+      {
+        "label": "Spray burst 3",
+        "duration": 0.22,
+        "pause": 0.15,
+        "targets": {
+          "gripper": 95,
+          "shoulder_pan": 0
+        }
+      },
+      {
+        "label": "Job done pose",
+        "duration": 0.8,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_lift": -8,
+          "elbow_flex": -12,
+          "wrist_flex": 18,
+          "wrist_roll": 20,
+          "gripper": 20
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Workshop Idle",
+    "description": "Gentle breathing sway, tiny head tilts, and soft gripper twitches. Great with Loop on.",
+    "steps": [
+      {
+        "label": "Relaxed upright",
+        "duration": 1.3,
+        "pause": 0.3,
+        "targets": {
+          "shoulder_pan": 0,
+          "shoulder_lift": -12,
+          "elbow_flex": -8,
+          "wrist_flex": 24,
+          "wrist_roll": 0,
+          "gripper": 18
+        }
+      },
+      {
+        "label": "Drift left + breathe in",
+        "duration": 1.4,
+        "pause": 0.25,
+        "targets": {
+          "shoulder_pan": 14,
+          "shoulder_lift": -8,
+          "wrist_flex": 20,
+          "wrist_roll": 14,
+          "gripper": 32
+        }
+      },
+      {
+        "label": "Drift right + breathe out",
+        "duration": 1.5,
+        "pause": 0.3,
+        "targets": {
+          "shoulder_pan": -14,
+          "shoulder_lift": -15,
+          "wrist_flex": 28,
+          "wrist_roll": -14,
+          "gripper": 15
+        }
+      },
+      {
+        "label": "Little gripper twitch",
+        "duration": 0.3,
+        "pause": 0.2,
+        "targets": {
+          "gripper": 48,
+          "wrist_flex": 22
+        }
+      },
+      {
+        "label": "Return to center",
+        "duration": 1.1,
+        "pause": 0.3,
+        "targets": {
+          "shoulder_pan": 0,
+          "shoulder_lift": -12,
+          "elbow_flex": -8,
+          "wrist_flex": 24,
+          "wrist_roll": 0,
+          "gripper": 18
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Shake Head No",
+    "description": "Rises upright and stubbornly shakes left and right with a skeptical tilt.",
+    "steps": [
+      {
+        "label": "Face forward",
+        "duration": 1.1,
+        "pause": 0.15,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": -10.0,
+          "elbow_flex": -14.0,
+          "wrist_flex": 22.0,
+          "wrist_roll": 0.0,
+          "gripper": 12.0
+        }
+      },
+      {
+        "label": "Shake left 1",
+        "duration": 0.25,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": 26.0,
+          "wrist_roll": 15.0
+        }
+      },
+      {
+        "label": "Shake right 1",
+        "duration": 0.28,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": -26.0,
+          "wrist_roll": -15.0
+        }
+      },
+      {
+        "label": "Shake left 2",
+        "duration": 0.28,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": 22.0,
+          "wrist_roll": 12.0
+        }
+      },
+      {
+        "label": "Shake right 2",
+        "duration": 0.28,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": -22.0,
+          "wrist_roll": -12.0
+        }
+      },
+      {
+        "label": "Firm center",
+        "duration": 0.4,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "wrist_roll": 0.0,
+          "wrist_flex": 26.0
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Startled / Spooked",
+    "description": "Jumps back in surprise with jaws wide open, checks around nervously, then calms down.",
+    "steps": [
+      {
+        "label": "Relaxed idle",
+        "duration": 1.0,
+        "pause": 0.25,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": -8.0,
+          "elbow_flex": -10.0,
+          "wrist_flex": 25.0,
+          "wrist_roll": 0.0,
+          "gripper": 18.0
+        }
+      },
+      {
+        "label": "Jump back!",
+        "duration": 0.28,
+        "pause": 0.25,
+        "targets": {
+          "shoulder_lift": -28.0,
+          "elbow_flex": -30.0,
+          "wrist_flex": -5.0,
+          "gripper": 95.0
+        }
+      },
+      {
+        "label": "Nervous glance left",
+        "duration": 0.35,
+        "pause": 0.2,
+        "targets": {
+          "shoulder_pan": 40.0,
+          "wrist_roll": -20.0,
+          "gripper": 75.0
+        }
+      },
+      {
+        "label": "Nervous glance right",
+        "duration": 0.45,
+        "pause": 0.2,
+        "targets": {
+          "shoulder_pan": -40.0,
+          "wrist_roll": 20.0,
+          "gripper": 70.0
+        }
+      },
+      {
+        "label": "Whew, calm down",
+        "duration": 1.1,
+        "pause": 0.15,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": -10.0,
+          "elbow_flex": -12.0,
+          "wrist_flex": 24.0,
+          "wrist_roll": 0.0,
+          "gripper": 20.0
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Happy Dance",
+    "description": "Playful rhythmic bounce with swaying shoulders, rolling wrist, and clapping gripper.",
+    "steps": [
+      {
+        "label": "Get ready",
+        "duration": 1.0,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": -5.0,
+          "elbow_flex": -20.0,
+          "wrist_flex": 20.0,
+          "wrist_roll": 0.0,
+          "gripper": 25.0
+        }
+      },
+      {
+        "label": "Groove left + clap open",
+        "duration": 0.32,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": 24.0,
+          "shoulder_lift": 5.0,
+          "elbow_flex": -32.0,
+          "wrist_roll": 45.0,
+          "gripper": 90.0
+        }
+      },
+      {
+        "label": "Bounce center + clap",
+        "duration": 0.28,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": -12.0,
+          "elbow_flex": -10.0,
+          "wrist_roll": 0.0,
+          "gripper": 15.0
+        }
+      },
+      {
+        "label": "Groove right + clap open",
+        "duration": 0.32,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": -24.0,
+          "shoulder_lift": 5.0,
+          "elbow_flex": -32.0,
+          "wrist_roll": -45.0,
+          "gripper": 90.0
+        }
+      },
+      {
+        "label": "Bounce center + clap",
+        "duration": 0.28,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": -12.0,
+          "elbow_flex": -10.0,
+          "wrist_roll": 0.0,
+          "gripper": 15.0
+        }
+      },
+      {
+        "label": "Spin flourish left",
+        "duration": 0.32,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_pan": 20.0,
+          "shoulder_lift": 8.0,
+          "elbow_flex": -35.0,
+          "wrist_roll": 65.0,
+          "gripper": 85.0
+        }
+      },
+      {
+        "label": "Spin flourish right",
+        "duration": 0.35,
+        "pause": 0.05,
+        "targets": {
+          "shoulder_pan": -20.0,
+          "shoulder_lift": 8.0,
+          "elbow_flex": -35.0,
+          "wrist_roll": -65.0,
+          "gripper": 85.0
+        }
+      },
+      {
+        "label": "Finish pose",
+        "duration": 0.65,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": -8.0,
+          "elbow_flex": -15.0,
+          "wrist_flex": 18.0,
+          "wrist_roll": 0.0,
+          "gripper": 30.0
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Sleepy Yawn",
+    "description": "Stretches up tall, opens gripper wide in a big yawn, then droops sleepily.",
+    "steps": [
+      {
+        "label": "Wake up stretch",
+        "duration": 1.3,
+        "pause": 0.15,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": -5.0,
+          "elbow_flex": -25.0,
+          "wrist_flex": 10.0,
+          "wrist_roll": 0.0,
+          "gripper": 15.0
+        }
+      },
+      {
+        "label": "Big yawn!",
+        "duration": 1.0,
+        "pause": 0.6,
+        "targets": {
+          "shoulder_lift": 12.0,
+          "elbow_flex": -42.0,
+          "wrist_flex": -20.0,
+          "gripper": 95.0
+        }
+      },
+      {
+        "label": "Close mouth slowly",
+        "duration": 0.9,
+        "pause": 0.2,
+        "targets": {
+          "shoulder_lift": -8.0,
+          "elbow_flex": -12.0,
+          "wrist_flex": 25.0,
+          "gripper": 12.0
+        }
+      },
+      {
+        "label": "Sleepy droop",
+        "duration": 1.3,
+        "pause": 0.3,
+        "targets": {
+          "shoulder_lift": -20.0,
+          "elbow_flex": 22.0,
+          "wrist_flex": 62.0,
+          "wrist_roll": 10.0,
+          "gripper": 8.0
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Hand Over Tool",
+    "description": "Reaches aside to grab an imaginary wrench, swings forward to hand it to you, and nods proudly.",
+    "steps": [
+      {
+        "label": "Reach to workbench",
+        "duration": 1.2,
+        "pause": 0.15,
+        "targets": {
+          "shoulder_pan": 45.0,
+          "shoulder_lift": 12.0,
+          "elbow_flex": -20.0,
+          "wrist_flex": 35.0,
+          "wrist_roll": 0.0,
+          "gripper": 85.0
+        }
+      },
+      {
+        "label": "Grab tool",
+        "duration": 0.35,
+        "pause": 0.25,
+        "targets": {
+          "gripper": 10.0
+        }
+      },
+      {
+        "label": "Lift tool up",
+        "duration": 0.7,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_pan": 45.0,
+          "shoulder_lift": -8.0,
+          "elbow_flex": -25.0,
+          "wrist_flex": 15.0
+        }
+      },
+      {
+        "label": "Swing to Tony & extend",
+        "duration": 1.0,
+        "pause": 0.35,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": 20.0,
+          "elbow_flex": -45.0,
+          "wrist_flex": 20.0,
+          "wrist_roll": 0.0
+        }
+      },
+      {
+        "label": "Release tool",
+        "duration": 0.35,
+        "pause": 0.3,
+        "targets": {
+          "gripper": 85.0
+        }
+      },
+      {
+        "label": "Pull back & proud nod",
+        "duration": 0.8,
+        "pause": 0.1,
+        "targets": {
+          "shoulder_lift": -10.0,
+          "elbow_flex": -15.0,
+          "wrist_flex": 38.0,
+          "gripper": 20.0
+        }
+      },
+      {
+        "label": "Head up",
+        "duration": 0.4,
+        "pause": 0.1,
+        "targets": {
+          "wrist_flex": 18.0
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Confused Head Tilt",
+    "description": "Stares down puzzled, tilts its wrist far to each side with tiny bewildered gripper twitches.",
+    "steps": [
+      {
+        "label": "Look down at mystery",
+        "duration": 1.2,
+        "pause": 0.25,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": 5.0,
+          "elbow_flex": 10.0,
+          "wrist_flex": 55.0,
+          "wrist_roll": 0.0,
+          "gripper": 20.0
+        }
+      },
+      {
+        "label": "Deep tilt left",
+        "duration": 0.55,
+        "pause": 0.35,
+        "targets": {
+          "wrist_roll": 68.0,
+          "shoulder_pan": 10.0,
+          "gripper": 42.0
+        }
+      },
+      {
+        "label": "Deep tilt right",
+        "duration": 0.65,
+        "pause": 0.35,
+        "targets": {
+          "wrist_roll": -68.0,
+          "shoulder_pan": -10.0,
+          "gripper": 18.0
+        }
+      },
+      {
+        "label": "Confused twitch",
+        "duration": 0.2,
+        "pause": 0.08,
+        "targets": {
+          "gripper": 52.0
+        }
+      },
+      {
+        "label": "Close twitch",
+        "duration": 0.2,
+        "pause": 0.25,
+        "targets": {
+          "gripper": 18.0
+        }
+      },
+      {
+        "label": "Look up puzzled",
+        "duration": 0.9,
+        "pause": 0.15,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": -10.0,
+          "elbow_flex": -12.0,
+          "wrist_flex": 20.0,
+          "wrist_roll": 18.0,
+          "gripper": 30.0
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Take a Bow",
+    "description": "Stands tall and proud, sweeps gracefully into a deep theatrical bow, then rises back up.",
+    "steps": [
+      {
+        "label": "Stand proud",
+        "duration": 1.2,
+        "pause": 0.25,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": -5.0,
+          "elbow_flex": -30.0,
+          "wrist_flex": 10.0,
+          "wrist_roll": 0.0,
+          "gripper": 80.0
+        }
+      },
+      {
+        "label": "Deep bow",
+        "duration": 1.3,
+        "pause": 0.6,
+        "targets": {
+          "shoulder_lift": 16.0,
+          "elbow_flex": 10.0,
+          "wrist_flex": 68.0,
+          "gripper": 25.0
+        }
+      },
+      {
+        "label": "Rise back up",
+        "duration": 1.1,
+        "pause": 0.2,
+        "targets": {
+          "shoulder_lift": -8.0,
+          "elbow_flex": -22.0,
+          "wrist_flex": 15.0,
+          "gripper": 75.0
+        }
+      },
+      {
+        "label": "Settle",
+        "duration": 0.5,
+        "pause": 0.1,
+        "targets": {
+          "gripper": 20.0,
+          "wrist_flex": 22.0
+        }
+      }
+    ]
+  },
+  {
+    "name": "DUM-E: Sneeze",
+    "description": "Two dramatic ah... ah... windups followed by a quick ACHOO snap and a little head shake.",
+    "steps": [
+      {
+        "label": "Normal stance",
+        "duration": 1.0,
+        "pause": 0.15,
+        "targets": {
+          "shoulder_pan": 0.0,
+          "shoulder_lift": -10.0,
+          "elbow_flex": -12.0,
+          "wrist_flex": 24.0,
+          "wrist_roll": 0.0,
+          "gripper": 15.0
+        }
+      },
+      {
+        "label": "Ah... (windup 1)",
+        "duration": 0.55,
+        "pause": 0.2,
+        "targets": {
+          "shoulder_lift": -18.0,
+          "elbow_flex": -22.0,
+          "wrist_flex": 0.0,
+          "gripper": 55.0
+        }
+      },
+      {
+        "label": "Ah... (windup 2)",
+        "duration": 0.5,
+        "pause": 0.25,
+        "targets": {
+          "shoulder_lift": -26.0,
+          "elbow_flex": -34.0,
+          "wrist_flex": -18.0,
+          "gripper": 92.0
+        }
+      },
+      {
+        "label": "ACHOO!",
+        "duration": 0.5,
+        "pause": 0.2,
+        "targets": {
+          "shoulder_lift": 15.0,
+          "elbow_flex": 5.0,
+          "wrist_flex": 55.0,
+          "gripper": 8.0
+        }
+      },
+      {
+        "label": "Shake it off left",
+        "duration": 0.24,
+        "pause": 0.03,
+        "targets": {
+          "shoulder_lift": -8.0,
+          "elbow_flex": -12.0,
+          "wrist_flex": 22.0,
+          "wrist_roll": 45.0
+        }
+      },
+      {
+        "label": "Shake it off right",
+        "duration": 0.26,
+        "pause": 0.03,
+        "targets": {
+          "wrist_roll": -45.0
+        }
+      },
+      {
+        "label": "Recover",
+        "duration": 0.5,
+        "pause": 0.1,
+        "targets": {
+          "wrist_roll": 0.0,
+          "gripper": 20.0
+        }
+      }
+    ]
+  }
+]

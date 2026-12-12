@@ -12,7 +12,9 @@ Run (with serial access):
 """
 
 import json
+import math
 import os
+import random
 import sys
 import threading
 import time
@@ -23,7 +25,7 @@ from lerobot.motors import Motor, MotorCalibration, MotorNormMode, SerialMotorsB
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from arm_config import load_config  # noqa: E402
+from arm_config import load_config, load_replays, save_replays  # noqa: E402
 from xbox_teleop import Pad  # noqa: E402
 
 CFG = load_config()
@@ -79,6 +81,21 @@ robot_lock = threading.Lock()
 torque_on = False
 move_state = {"running": False, "stop": False, "targets": {}}
 move_thread = None
+
+replays_lock = threading.Lock()
+REPLAYS = load_replays()
+replay_state = {
+    "running": False,
+    "stop": False,
+    "name": None,
+    "step_index": 0,
+    "step_count": 0,
+    "step_label": "",
+    "loop": False,
+    "speed": 1.0,
+    "error": None,
+}
+last_random_replay = None
 
 safety = {"released": {}, "events": []}
 overload_since = {}
@@ -401,6 +418,7 @@ def get_state():
         "id": ARM_ID,
         "torque_on": False,
         "moving": move_state["running"],
+        "replay": get_replay_status(),
         "pad": get_pad_state(),
         "error": None,
         "joints": [],
@@ -539,6 +557,256 @@ def start_move(targets, duration):
     return True
 
 
+def get_replays():
+    with replays_lock:
+        return json.loads(json.dumps(REPLAYS))
+
+
+def get_replay_status():
+    return {
+        "running": bool(replay_state["running"]),
+        "name": replay_state["name"],
+        "step_index": int(replay_state["step_index"]),
+        "step_count": int(replay_state["step_count"]),
+        "step_label": replay_state["step_label"] or "",
+        "loop": bool(replay_state["loop"]),
+        "speed": float(replay_state["speed"]),
+        "error": replay_state["error"],
+    }
+
+
+def normalize_replay(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("replay must be an object")
+    name = str(raw.get("name") or "").strip()
+    if not name:
+        raise ValueError("replay name is required")
+    description = str(raw.get("description") or "").strip()
+    raw_steps = raw.get("steps")
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise ValueError("replay must have at least one step")
+    steps = []
+    for idx, step in enumerate(raw_steps):
+        if not isinstance(step, dict):
+            raise ValueError(f"step {idx + 1} must be an object")
+        label = str(step.get("label") or f"Step {idx + 1}").strip()
+        try:
+            duration = float(step.get("duration", 1.0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"step {idx + 1} has invalid duration") from exc
+        try:
+            pause = float(step.get("pause", 0.0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"step {idx + 1} has invalid pause") from exc
+        if not math.isfinite(duration) or not math.isfinite(pause):
+            raise ValueError(f"step {idx + 1} has non-finite timing")
+        duration = max(0.05, min(60.0, round(duration, 3)))
+        pause = max(0.0, min(60.0, round(pause, 3)))
+        raw_targets = step.get("targets") or {}
+        if not isinstance(raw_targets, dict):
+            raise ValueError(f"step {idx + 1} targets must be an object")
+        targets = {}
+        for j, val in raw_targets.items():
+            if j not in JOINTS or val is None or val == "":
+                continue
+            try:
+                fval = float(val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"step {idx + 1} joint {j} is not a number") from exc
+            if not math.isfinite(fval):
+                raise ValueError(f"step {idx + 1} joint {j} is not finite")
+            targets[j] = round(fval, 2)
+        if not targets and pause <= 0.0:
+            raise ValueError(f"step {idx + 1} must set at least one joint target or a pause")
+        steps.append({
+            "label": label,
+            "duration": duration,
+            "pause": pause,
+            "targets": targets,
+        })
+    return {"name": name, "description": description, "steps": steps}
+
+
+def save_replay(raw, original_name=None):
+    replay = normalize_replay(raw)
+    with replays_lock:
+        target_name = (original_name or replay["name"]).strip()
+        replaced = False
+        for i, existing in enumerate(REPLAYS):
+            if existing.get("name") == target_name:
+                REPLAYS[i] = replay
+                replaced = True
+                break
+        if not replaced:
+            for i, existing in enumerate(REPLAYS):
+                if existing.get("name") == replay["name"]:
+                    REPLAYS[i] = replay
+                    replaced = True
+                    break
+        if not replaced:
+            REPLAYS.append(replay)
+        save_replays(REPLAYS)
+    return replay
+
+
+def delete_replay(name):
+    target = str(name or "").strip()
+    if not target:
+        return False
+    with replays_lock:
+        before = len(REPLAYS)
+        REPLAYS[:] = [r for r in REPLAYS if r.get("name") != target]
+        removed = len(REPLAYS) < before
+        if removed:
+            save_replays(REPLAYS)
+        return removed
+
+
+def stop_motion(wait_seconds=0.0):
+    move_state["stop"] = True
+    replay_state["stop"] = True
+    if wait_seconds > 0:
+        deadline = time.monotonic() + wait_seconds
+        while (move_state["running"] or replay_state["running"]) and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+
+def _run_replay(replay, loop=False, speed=1.0):
+    global torque_on
+    steps = replay["steps"]
+    move_state.update({"running": True, "stop": False, "targets": {}})
+    replay_state.update({
+        "running": True,
+        "stop": False,
+        "name": replay["name"],
+        "step_index": 0,
+        "step_count": len(steps),
+        "step_label": "",
+        "loop": bool(loop),
+        "speed": float(speed),
+        "error": None,
+    })
+    try:
+        with robot_lock:
+            enable_all(robot)
+            torque_on = True
+            obs = robot.get_observation()
+        current = {}
+        for j in JOINTS:
+            v = obs.get(f"{j}.pos")
+            if v is not None:
+                current[j] = float(v)
+
+        while True:
+            for idx, step in enumerate(steps):
+                if move_state["stop"] or replay_state["stop"]:
+                    break
+                limits = get_limits()
+                if limits is None:
+                    raise RuntimeError("no calibration loaded")
+                replay_state["step_index"] = idx + 1
+                replay_state["step_label"] = step.get("label") or f"Step {idx + 1}"
+
+                step_targets = {
+                    j: collision_clamp(j, clamp(j, v, limits))
+                    for j, v in (step.get("targets") or {}).items()
+                    if j in limits and j not in safety["released"]
+                }
+                move_state["targets"] = step_targets
+
+                if step_targets:
+                    start = {}
+                    missing = [j for j in step_targets if j not in current]
+                    if missing:
+                        with robot_lock:
+                            obs = robot.get_observation()
+                        for j in missing:
+                            if obs.get(f"{j}.pos") is not None:
+                                current[j] = float(obs[f"{j}.pos"])
+                    for j in step_targets:
+                        start[j] = current.get(j, step_targets[j])
+
+                    eff_duration = max(0.05, float(step.get("duration", 1.0)) / speed)
+                    n_ticks = max(1, int(round(eff_duration * 50)))
+                    for i in range(1, n_ticks + 1):
+                        if move_state["stop"] or replay_state["stop"]:
+                            break
+                        a = i / n_ticks
+                        # Cosine ease-in-out gives smooth, lifelike DUM-E motion.
+                        eased = 0.5 - 0.5 * math.cos(math.pi * a)
+                        action = {}
+                        for j, tgt in step_targets.items():
+                            if j in safety["released"]:
+                                continue
+                            val = collision_clamp(j, start[j] + (tgt - start[j]) * eased)
+                            action[f"{j}.pos"] = val
+                            current[j] = val
+                        if action:
+                            stamp = time.monotonic()
+                            for j in step_targets:
+                                if j not in safety["released"]:
+                                    last_cmd[j] = stamp
+                            with robot_lock:
+                                robot.send_action(action)
+                        time.sleep(1.0 / 50.0)
+
+                pause = max(0.0, float(step.get("pause", 0.0)) / speed)
+                if pause > 0 and not (move_state["stop"] or replay_state["stop"]):
+                    pause_end = time.monotonic() + pause
+                    while time.monotonic() < pause_end:
+                        if move_state["stop"] or replay_state["stop"]:
+                            break
+                        time.sleep(min(0.02, max(0.0, pause_end - time.monotonic())))
+
+            if not loop or move_state["stop"] or replay_state["stop"]:
+                break
+    except Exception as e:  # noqa: BLE001
+        err = f"{type(e).__name__}: {e}"
+        replay_state["error"] = err
+        move_state["error"] = err
+    finally:
+        replay_state.update({
+            "running": False,
+            "stop": False,
+            "step_index": 0,
+            "step_label": "",
+        })
+        move_state.update({"running": False, "targets": {}})
+
+
+def start_replay(replay, loop=False, speed=1.0):
+    global move_thread
+    if get_limits() is None:
+        return False, "arm offline or no calibration"
+    if move_state["running"] or replay_state["running"]:
+        stop_motion(wait_seconds=1.0)
+    if move_state["running"] or replay_state["running"]:
+        return False, "another motion is still stopping"
+    speed = max(0.25, min(3.0, float(speed or 1.0)))
+    move_thread = threading.Thread(
+        target=_run_replay,
+        args=(replay, bool(loop), speed),
+        daemon=True,
+        name="replay",
+    )
+    move_thread.start()
+    return True, None
+
+
+def start_random_replay(loop=False, speed=1.0):
+    global last_random_replay
+    items = get_replays()
+    if not items:
+        return None, "no replays available"
+    candidates = [r for r in items if r["name"] != last_random_replay] or items
+    chosen = random.choice(candidates)
+    last_random_replay = chosen["name"]
+    ok, err = start_replay(chosen, loop=loop, speed=speed)
+    if not ok:
+        return None, err
+    return chosen, None
+
+
 def _available(r):
     return getattr(r, "available", JOINTS)
 
@@ -585,11 +853,8 @@ def release_arm():
             if j in limits
         }
         if targets and not pose_reached(targets):
-            if move_state["running"]:
-                move_state["stop"] = True
-                deadline = time.monotonic() + 2.0
-                while move_state["running"] and time.monotonic() < deadline:
-                    time.sleep(0.05)
+            if move_state["running"] or replay_state["running"]:
+                stop_motion(wait_seconds=2.0)
             if start_move(targets, RELEASE_MOVE_SECONDS):
                 deadline = time.monotonic() + RELEASE_TIMEOUT_SECONDS
                 while move_state["running"] and time.monotonic() < deadline:
@@ -642,6 +907,7 @@ def _block_joint(r, joint, present_raw, direction, load_pct, error_deg):
     collision_streak.pop(joint, None)
     load_baseline.pop(joint, None)
     move_state["stop"] = True  # a blocked joint invalidates the rest of the path
+    replay_state["stop"] = True
     print(f"[contact] {joint}: {event}", flush=True)
 
 
@@ -907,6 +1173,43 @@ INDEX_HTML = r"""<!doctype html>
   .health-table tbody tr:hover { background: rgba(255,255,255,.02); }
   .card { box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05); }
   .card.offline { opacity: .55; border-style: dashed; box-shadow: none; }
+  .replay-layout { display: grid; grid-template-columns: minmax(280px, 0.95fr) minmax(360px, 1.25fr); gap: 16px; align-items: start; }
+  @media (max-width: 960px) { .replay-layout { grid-template-columns: 1fr; } }
+  .replay-list { display: flex; flex-direction: column; gap: 10px; }
+  .replay-item {
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px;
+    background: #0b0b0e; transition: border-color .15s, background .15s;
+  }
+  .replay-item.active { border-color: rgba(52,211,153,.55); background: rgba(52,211,153,.05); }
+  .replay-item.editing { border-color: rgba(161,161,170,.65); }
+  .replay-item-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; flex-wrap: wrap; }
+  .replay-item-name { font-weight: 600; font-size: 13.5px; }
+  .replay-item-desc { color: var(--muted-foreground); font-size: 12px; margin-bottom: 10px; }
+  .replay-item-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .replay-item-actions button { height: 28px; padding: 0 10px; font-size: 12px; }
+  .field-row { display: grid; grid-template-columns: 1fr; gap: 8px; margin-bottom: 12px; }
+  .field-row input[type=text] {
+    width: 100%; background: var(--background); border: 1px solid var(--border); color: var(--foreground);
+    border-radius: var(--radius); height: 34px; padding: 0 10px; font-size: 13px;
+  }
+  .step-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+  .step-card {
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; background: #0b0b0e;
+  }
+  .step-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  .step-num { font-size: 11.5px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; min-width: 24px; }
+  .step-head input[type=text] {
+    flex: 1; min-width: 120px; background: var(--background); border: 1px solid var(--border);
+    color: var(--foreground); border-radius: var(--radius); height: 30px; padding: 0 8px; font-size: 12.5px;
+  }
+  .step-head input[type=number] { width: 66px; height: 30px; font-size: 12px; padding: 0 6px; }
+  .step-head .mini { height: 28px; padding: 0 8px; font-size: 12px; }
+  .step-joints { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
+  @media (max-width: 640px) { .step-joints { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  .step-joint { display: flex; flex-direction: column; gap: 2px; }
+  .step-joint label { font-size: 10.5px; color: var(--muted-foreground); }
+  .step-joint input[type=number] { width: 100%; height: 28px; font-size: 12px; padding: 0 6px; }
+  .ok-msg { color: #34d399; font-size: 12.5px; margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -924,6 +1227,7 @@ INDEX_HTML = r"""<!doctype html>
 
   <div class="tabs">
     <button class="tab active" data-tab="control">Control</button>
+    <button class="tab" data-tab="replays">Replays</button>
     <button class="tab" data-tab="3d">3D</button>
   </div>
 
@@ -972,6 +1276,59 @@ INDEX_HTML = r"""<!doctype html>
       <div id="health-err" class="err"></div>
     </div>
   </div>
+  </section>
+
+  <section id="tab-replays" hidden>
+    <div class="banner">Play expressive DUM-E sequences over time or build your own multi-step timelines. Leave a joint blank in a step to keep its previous position. <b>Stop</b> halts playback immediately; <b>Release</b> moves to <b>Home</b> first.</div>
+
+    <div class="toolbar" style="margin-bottom:16px">
+      <span class="lbl">Speed</span>
+      <select id="replay-speed" style="width:82px">
+        <option value="0.5">0.5×</option>
+        <option value="0.75">0.75×</option>
+        <option value="1" selected>1.0×</option>
+        <option value="1.25">1.25×</option>
+        <option value="1.5">1.5×</option>
+        <option value="2">2.0×</option>
+      </select>
+      <label class="live-toggle"><input type="checkbox" id="replay-loop"> Loop</label>
+      <button id="replay-random" class="primary">Random DUM-E</button>
+      <button id="replay-stop" class="danger">Stop replay</button>
+      <span class="pill" id="replay-status-pill" style="margin-left:auto"><span class="dot"></span><span id="replay-status">idle</span></span>
+    </div>
+
+    <div class="replay-layout">
+      <div class="card">
+        <div class="section-head">
+          <h2>Replay library</h2>
+          <span class="muted">DUM-E &amp; custom actions</span>
+          <span class="spacer"></span>
+          <button id="replay-new" style="height:28px; padding:0 10px; font-size:12px">+ New</button>
+        </div>
+        <div class="replay-list" id="replay-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <h2 id="editor-title">Custom replay editor</h2>
+          <span class="spacer"></span>
+          <button id="editor-test" style="height:30px; padding:0 11px; font-size:12.5px">Test draft</button>
+          <button id="editor-save" class="primary" style="height:30px; padding:0 12px; font-size:12.5px">Save replay</button>
+        </div>
+        <div class="field-row">
+          <input id="editor-name" type="text" placeholder="Replay name (e.g. DUM-E: Hello World)">
+          <input id="editor-desc" type="text" placeholder="Short description (optional)">
+        </div>
+        <div class="toolbar">
+          <button id="step-add-live">+ Capture live pose</button>
+          <button id="step-add-targets">+ From targets</button>
+          <button id="step-add-blank">+ Blank step</button>
+        </div>
+        <div class="step-list" id="replay-steps"></div>
+        <div id="replay-msg" class="ok-msg"></div>
+        <div id="replay-err" class="err"></div>
+      </div>
+    </div>
   </section>
 
   <section id="tab-3d" hidden>
@@ -1155,7 +1512,11 @@ async function pollState() {
     $("pad-text").textContent = padFresh
       ? ((pad.name || "").includes("Xbox") ? "Xbox controller" : (pad.name || "controller"))
       : (pad.connected ? "pad stale" : "no pad");
-    $("move-status").textContent = s.moving ? "moving…" : "idle";
+    const rp = s.replay || {};
+    updateReplayStatus(rp);
+    $("move-status").textContent = rp.running
+      ? `replay: ${rp.name} (${rp.step_index}/${rp.step_count})`
+      : (s.moving ? "moving…" : "idle");
     if (!joints.length && s.joints.length) { buildJoints(s.joints); buildPresets(s.presets); }
     s.joints.forEach(j => {
       live[j.name] = j.value;
@@ -1345,13 +1706,316 @@ document.querySelectorAll(".tabs .tab").forEach(btn => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".tabs .tab").forEach(b => b.classList.toggle("active", b === btn));
     $("tab-control").hidden = btn.dataset.tab !== "control";
+    $("tab-replays").hidden = btn.dataset.tab !== "replays";
     $("tab-3d").hidden = btn.dataset.tab !== "3d";
   });
+});
+
+// ---- Replays (DUM-E & custom timelines) ----
+const JOINT_META = [
+  { key: "shoulder_pan", short: "pan" },
+  { key: "shoulder_lift", short: "lift" },
+  { key: "elbow_flex", short: "elbow" },
+  { key: "wrist_flex", short: "wrist" },
+  { key: "wrist_roll", short: "roll" },
+  { key: "gripper", short: "grip %" },
+];
+let replayLibrary = [];
+let activeReplayName = null;
+let editingOriginalName = null;
+let editorSteps = [];
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function replayTotalSeconds(rp) {
+  return (rp.steps || []).reduce((acc, st) => acc + (+st.duration || 0) + (+st.pause || 0), 0);
+}
+
+function replaySpeedVal() { return Math.max(0.25, +$("replay-speed").value || 1.0); }
+function replayLoopVal() { return !!$("replay-loop").checked; }
+
+function setReplayFeedback(msg, isErr = false) {
+  $("replay-msg").textContent = isErr ? "" : (msg || "");
+  $("replay-err").textContent = isErr ? (msg || "") : "";
+}
+
+function updateReplayStatus(rp) {
+  const running = !!(rp && rp.running);
+  const nextActive = running ? rp.name : null;
+  const pill = $("replay-status-pill");
+  if (pill) {
+    pill.classList.toggle("on", running);
+    pill.classList.toggle("off", false);
+  }
+  const el = $("replay-status");
+  if (el) {
+    if (running) {
+      const lbl = rp.step_label ? ` · ${rp.step_label}` : "";
+      el.textContent = `${rp.name} (${rp.step_index}/${rp.step_count}${lbl})`;
+    } else {
+      el.textContent = "idle";
+    }
+  }
+  if (rp && rp.error && $("replay-err").textContent !== rp.error) {
+    $("replay-err").textContent = rp.error;
+  }
+  if (nextActive !== activeReplayName) {
+    activeReplayName = nextActive;
+    renderReplayList();
+  }
+}
+
+function renderReplayList() {
+  const box = $("replay-list");
+  if (!box) return;
+  if (!replayLibrary.length) {
+    box.innerHTML = '<div class="range-note">No saved replays yet. Create one on the right.</div>';
+    return;
+  }
+  box.innerHTML = "";
+  replayLibrary.forEach(rp => {
+    const item = document.createElement("div");
+    item.className = "replay-item"
+      + (rp.name === activeReplayName ? " active" : "")
+      + (rp.name === editingOriginalName ? " editing" : "");
+    const secs = replayTotalSeconds(rp).toFixed(1);
+    const nSteps = (rp.steps || []).length;
+    item.innerHTML = `
+      <div class="replay-item-head">
+        <span class="replay-item-name">${esc(rp.name)}</span>
+        <span class="badge" style="margin-left:auto">${nSteps} step${nSteps === 1 ? "" : "s"} · ${secs}s</span>
+      </div>
+      ${rp.description ? `<div class="replay-item-desc">${esc(rp.description)}</div>` : ""}
+      <div class="replay-item-actions">
+        <button class="primary" data-act="play">Play</button>
+        <button data-act="edit">Edit</button>
+        <button class="danger" data-act="delete">Delete</button>
+      </div>`;
+    item.querySelector('[data-act="play"]').addEventListener("click", () => playNamedReplay(rp.name));
+    item.querySelector('[data-act="edit"]').addEventListener("click", () => loadIntoEditor(rp));
+    item.querySelector('[data-act="delete"]').addEventListener("click", () => removeReplay(rp.name));
+    box.appendChild(item);
+  });
+}
+
+function renderEditorSteps() {
+  const box = $("replay-steps");
+  if (!box) return;
+  if (!editorSteps.length) {
+    box.innerHTML = '<div class="range-note">No steps yet. Capture the arm\'s live pose or add a blank step above.</div>';
+    return;
+  }
+  box.innerHTML = "";
+  editorSteps.forEach((st, idx) => {
+    const card = document.createElement("div");
+    card.className = "step-card";
+    const jointsHtml = JOINT_META.map(jm => {
+      const val = st.targets && st.targets[jm.key] != null ? st.targets[jm.key] : "";
+      return `<div class="step-joint">
+        <label>${jm.short}</label>
+        <input type="number" step="0.5" placeholder="—" data-joint="${jm.key}" value="${val}">
+      </div>`;
+    }).join("");
+    card.innerHTML = `
+      <div class="step-head">
+        <span class="step-num">#${idx + 1}</span>
+        <input type="text" data-field="label" value="${esc(st.label || "")}" placeholder="Step label">
+        <span class="lbl" style="font-size:11.5px;color:var(--muted-foreground)">dur</span>
+        <input type="number" step="0.05" min="0.05" data-field="duration" value="${st.duration != null ? st.duration : 1.0}" title="Move duration (s)">
+        <span class="lbl" style="font-size:11.5px;color:var(--muted-foreground)">hold</span>
+        <input type="number" step="0.05" min="0" data-field="pause" value="${st.pause != null ? st.pause : 0}" title="Pause after move (s)">
+        <button class="mini" data-act="up" title="Move up">↑</button>
+        <button class="mini" data-act="down" title="Move down">↓</button>
+        <button class="mini" data-act="dup" title="Duplicate">Dup</button>
+        <button class="mini danger" data-act="del" title="Remove">×</button>
+      </div>
+      <div class="step-joints">${jointsHtml}</div>`;
+    card.querySelector('[data-field="label"]').addEventListener("input", (e) => { st.label = e.target.value; });
+    card.querySelector('[data-field="duration"]').addEventListener("input", (e) => { st.duration = +e.target.value; });
+    card.querySelector('[data-field="pause"]').addEventListener("input", (e) => { st.pause = +e.target.value; });
+    card.querySelectorAll("[data-joint]").forEach(inp => {
+      inp.addEventListener("input", (e) => {
+        st.targets = st.targets || {};
+        if (e.target.value === "") delete st.targets[inp.dataset.joint];
+        else st.targets[inp.dataset.joint] = +e.target.value;
+      });
+    });
+    card.querySelector('[data-act="up"]').addEventListener("click", () => {
+      if (idx > 0) { [editorSteps[idx - 1], editorSteps[idx]] = [editorSteps[idx], editorSteps[idx - 1]]; renderEditorSteps(); }
+    });
+    card.querySelector('[data-act="down"]').addEventListener("click", () => {
+      if (idx < editorSteps.length - 1) { [editorSteps[idx + 1], editorSteps[idx]] = [editorSteps[idx], editorSteps[idx + 1]]; renderEditorSteps(); }
+    });
+    card.querySelector('[data-act="dup"]').addEventListener("click", () => {
+      editorSteps.splice(idx + 1, 0, JSON.parse(JSON.stringify(st)));
+      renderEditorSteps();
+    });
+    card.querySelector('[data-act="del"]').addEventListener("click", () => {
+      editorSteps.splice(idx, 1);
+      renderEditorSteps();
+    });
+    box.appendChild(card);
+  });
+}
+
+function loadIntoEditor(rp) {
+  editingOriginalName = rp ? rp.name : null;
+  $("editor-title").textContent = rp ? `Edit: ${rp.name}` : "New custom replay";
+  $("editor-name").value = rp ? (rp.name || "") : "";
+  $("editor-desc").value = rp ? (rp.description || "") : "";
+  editorSteps = rp ? JSON.parse(JSON.stringify(rp.steps || [])) : [];
+  setReplayFeedback("");
+  renderEditorSteps();
+  renderReplayList();
+}
+
+async function fetchReplays() {
+  try {
+    const r = await fetch("/api/replays");
+    const d = await r.json();
+    replayLibrary = d.replays || [];
+    renderReplayList();
+    if (!editingOriginalName && !editorSteps.length && replayLibrary.length) {
+      loadIntoEditor(replayLibrary[0]);
+    }
+  } catch (e) { setReplayFeedback("Failed to load replays: " + e, true); }
+}
+
+async function postReplay(url, body) {
+  try {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      setReplayFeedback(d.error || ("request failed (" + r.status + ")"), true);
+      return null;
+    }
+    return d;
+  } catch (e) {
+    setReplayFeedback("request error: " + e, true);
+    return null;
+  }
+}
+
+async function playNamedReplay(name) {
+  setReplayFeedback("");
+  const d = await postReplay("/api/replays/play", {
+    name,
+    loop: replayLoopVal(),
+    speed: replaySpeedVal(),
+  });
+  if (d) setReplayFeedback(`Playing "${name}"`);
+}
+
+async function removeReplay(name) {
+  const d = await postReplay("/api/replays/delete", { name });
+  if (!d) return;
+  replayLibrary = d.replays || [];
+  if (editingOriginalName === name) loadIntoEditor(null);
+  else renderReplayList();
+  setReplayFeedback(`Deleted "${name}"`);
+}
+
+$("replay-random").addEventListener("click", async () => {
+  setReplayFeedback("");
+  const d = await postReplay("/api/replays/random", {
+    loop: replayLoopVal(),
+    speed: replaySpeedVal(),
+  });
+  if (d && d.chosen_replay) setReplayFeedback(`Playing random: "${d.chosen_replay}"`);
+});
+
+$("replay-stop").addEventListener("click", async () => {
+  const d = await postReplay("/api/replays/stop", {});
+  if (d) setReplayFeedback("Stopped replay.");
+});
+
+$("replay-new").addEventListener("click", () => {
+  loadIntoEditor(null);
+  editorSteps = [{ label: "Step 1", duration: 1.0, pause: 0.1, targets: {} }];
+  renderEditorSteps();
+  $("editor-name").focus();
+});
+
+$("step-add-live").addEventListener("click", () => {
+  const t = {};
+  JOINT_META.forEach(jm => {
+    if (live[jm.key] != null) t[jm.key] = Math.round(live[jm.key] * 10) / 10;
+  });
+  editorSteps.push({
+    label: `Pose ${editorSteps.length + 1}`,
+    duration: durationVal(),
+    pause: 0.1,
+    targets: t,
+  });
+  renderEditorSteps();
+});
+
+$("step-add-targets").addEventListener("click", () => {
+  const t = {};
+  JOINT_META.forEach(jm => {
+    if (targets[jm.key] != null) t[jm.key] = Math.round(targets[jm.key] * 10) / 10;
+  });
+  editorSteps.push({
+    label: `Target ${editorSteps.length + 1}`,
+    duration: durationVal(),
+    pause: 0.1,
+    targets: t,
+  });
+  renderEditorSteps();
+});
+
+$("step-add-blank").addEventListener("click", () => {
+  editorSteps.push({
+    label: `Step ${editorSteps.length + 1}`,
+    duration: 0.4,
+    pause: 0.05,
+    targets: {},
+  });
+  renderEditorSteps();
+});
+
+$("editor-test").addEventListener("click", async () => {
+  setReplayFeedback("");
+  const d = await postReplay("/api/replays/play", {
+    name: $("editor-name").value.trim() || "Custom draft",
+    description: $("editor-desc").value.trim(),
+    steps: editorSteps,
+    loop: replayLoopVal(),
+    speed: replaySpeedVal(),
+  });
+  if (d) setReplayFeedback("Playing draft…");
+});
+
+$("editor-save").addEventListener("click", async () => {
+  setReplayFeedback("");
+  const name = $("editor-name").value.trim();
+  const payload = {
+    original_name: editingOriginalName,
+    replay: {
+      name,
+      description: $("editor-desc").value.trim(),
+      steps: editorSteps,
+    },
+  };
+  const d = await postReplay("/api/replays/save", payload);
+  if (!d) return;
+  replayLibrary = d.replays || [];
+  loadIntoEditor(d.replay);
+  setReplayFeedback(`Saved "${d.replay.name}"`);
 });
 
 setInterval(pollState, 150);
 setInterval(pollTelemetry, 1000);
 pollState();
+fetchReplays();
 </script>
 
 <script type="importmap">
@@ -1937,6 +2601,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/telemetry":
             self._send_json(get_telemetry())
             return
+        if self.path == "/api/replays":
+            self._send_json({"replays": get_replays(), "state": get_replay_status()})
+            return
         if self.path.startswith("/vendor/"):
             rel = self.path[len("/vendor/"):]
             if ".." in rel:
@@ -1973,11 +2640,71 @@ class Handler(BaseHTTPRequestHandler):
                     st["error"] = err
                 self._send_json(st)
                 return
-            if self.path in ("/api/go", "/api/jog", "/api/hold", "/api/relax", "/api/stop", "/api/home"):
+            if self.path == "/api/replays/save":
+                try:
+                    saved = save_replay(data.get("replay") if isinstance(data.get("replay"), dict) else data,
+                                        original_name=data.get("original_name"))
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                    return
+                self._send_json({"ok": True, "replay": saved, "replays": get_replays()})
+                return
+            if self.path == "/api/replays/delete":
+                removed = delete_replay(data.get("name"))
+                if not removed:
+                    self._send_json({"error": "replay not found"}, 404)
+                    return
+                self._send_json({"ok": True, "replays": get_replays()})
+                return
+            if self.path == "/api/replays/stop":
+                stop_motion()
+                self._send_json(get_state())
+                return
+            if self.path in (
+                "/api/go", "/api/jog", "/api/hold", "/api/relax", "/api/stop", "/api/home",
+                "/api/replays/play", "/api/replays/random",
+            ):
                 err = connect()
                 if err:
                     self._send_json({"error": err}, 503)
                     return
+            if self.path == "/api/replays/play":
+                loop = bool(data.get("loop", False))
+                speed = float(data.get("speed", 1.0))
+                if isinstance(data.get("steps"), list):
+                    try:
+                        replay = normalize_replay({
+                            "name": data.get("name") or "Custom draft",
+                            "description": data.get("description") or "",
+                            "steps": data["steps"],
+                        })
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, 400)
+                        return
+                else:
+                    name = str(data.get("name") or "").strip()
+                    matches = [r for r in get_replays() if r.get("name") == name]
+                    if not matches:
+                        self._send_json({"error": f"replay not found: {name}"}, 404)
+                        return
+                    replay = matches[0]
+                ok, err = start_replay(replay, loop=loop, speed=speed)
+                if not ok:
+                    self._send_json({"error": err or "unable to start replay"}, 409)
+                    return
+                self._send_json(get_state())
+                return
+            if self.path == "/api/replays/random":
+                loop = bool(data.get("loop", False))
+                speed = float(data.get("speed", 1.0))
+                chosen, err = start_random_replay(loop=loop, speed=speed)
+                if err or chosen is None:
+                    self._send_json({"error": err or "unable to start random replay"}, 409)
+                    return
+                st = get_state()
+                st["chosen_replay"] = chosen["name"]
+                self._send_json(st)
+                return
             if self.path == "/api/jog":
                 limits = get_limits()
                 if limits is None:
@@ -2003,6 +2730,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"error": "torque off; press Hold"}, 409)
                     return
                 move_state["stop"] = True
+                replay_state["stop"] = True
                 with robot_lock:
                     robot.send_action({f"{j}.pos": v for j, v in targets.items()})
                 stamp = time.monotonic()
@@ -2030,6 +2758,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/api/stop":
                 move_state["stop"] = True
+                replay_state["stop"] = True
                 self._send_json(get_state())
                 return
             self._send_json({"error": "not found"}, 404)
