@@ -19,6 +19,7 @@ scripts/
   _env.sh                      # venv + HF_LEROBOT_HOME
   arm_config.py                # shared loader for config/arm.json
   arm_webapp.py                # six-joint web console
+  run-console.sh               # start the web console (venv + dialout)
   servo_webapp.py              # single-motor bench dashboard
   follower_cli.py              # terminal joint control
   recalibrate_joint.py         # re-record one joint's range
@@ -227,9 +228,11 @@ in the current pose.
 ## 4. Web console
 
 ```bash
-newgrp dialout          # or activate the venv in a login shell with dialout
-scripts/arm_webapp.py
+scripts/run-console.sh
 ```
+
+The launcher activates `.venv`, joins `dialout` for the session when needed, and
+refuses to start a second copy.
 
 Open **http://127.0.0.1:8765**.
 
@@ -452,6 +455,7 @@ Local timestamped backups under `.calibration/` are ignored by git.
 | `scripts/teleoperate.sh [robot-port] [teleop-port]` | Leader drives follower |
 | `scripts/recalibrate_joint.py --joint <name>` | Re-record one joint's range |
 | `scripts/arm_webapp.py` | Six-joint web console |
+| `scripts/run-console.sh` | Start the console (venv + dialout) |
 | `scripts/servo_webapp.py` | Single-motor bench dashboard |
 | `scripts/follower_cli.py` | Terminal control |
 | `scripts/check-env.sh` | Environment, ports, config, calibration |
