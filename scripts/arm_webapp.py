@@ -20,12 +20,31 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import cv2
+import numpy as np
+import requests
 
 from lerobot.motors import Motor, MotorCalibration, MotorNormMode, SerialMotorsBus
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arm_config import load_config, load_replays, save_replays  # noqa: E402
+from camera import (  # noqa: E402
+    CameraService,
+    draw_metric_grid,
+    pixel_to_table_mm as cam_pixel_to_table_mm,
+)
+from vlm_agent import (  # noqa: E402
+    compile_plan,
+    execute_plan,
+    load_homography,
+    plan_from_image,
+    render_overlay,
+    run_closed_loop,
+    save_run_log,
+)
 from xbox_teleop import Pad  # noqa: E402
 
 CFG = load_config()
@@ -1229,6 +1248,7 @@ INDEX_HTML = r"""<!doctype html>
     <button class="tab active" data-tab="control">Control</button>
     <button class="tab" data-tab="replays">Replays</button>
     <button class="tab" data-tab="3d">3D</button>
+    <button class="tab" data-tab="vision">Vision</button>
   </div>
 
   <section id="tab-control">
@@ -1342,6 +1362,122 @@ INDEX_HTML = r"""<!doctype html>
       </div>
       <div class="chart-wrap"><canvas id="arm3d" width="1000" height="560"></canvas></div>
       <div id="arm3d-error" class="err"></div>
+    </div>
+  </section>
+
+  <section id="tab-vision" hidden>
+    <style>
+      .vision-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(320px, 1fr); gap: 16px; }
+      @media (max-width: 1100px) { .vision-grid { grid-template-columns: 1fr; } }
+      .vision-badges { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+      .vision-frame-wrap { background: var(--background); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+      #vision-frame { display: block; width: 100%; height: auto; cursor: crosshair; }
+      .vision-caption { margin-top: 8px; font-size: 12px; color: var(--muted-foreground); }
+      .vision-textarea { width: 100%; box-sizing: border-box; background: var(--background); color: var(--foreground); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; font-family: inherit; font-size: 14px; line-height: 1.45; resize: vertical; }
+      .vision-textarea:focus { outline: 2px solid var(--ring); outline-offset: 1px; }
+      .vision-chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0 12px; }
+      .vchip { background: var(--background); color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+      .vchip:hover { color: var(--foreground); border-color: var(--ring); }
+      .vision-status { margin-top: 12px; padding: 8px 12px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--background); font-size: 13px; color: var(--muted); }
+      .vision-status.work { color: #fbbf24; border-color: rgba(245,158,11,.35); background: rgba(245,158,11,.06); }
+      .vision-status.ok { color: #34d399; border-color: rgba(52,211,153,.35); background: rgba(52,211,153,.06); }
+      .vision-status.err { color: var(--destructive); border-color: rgba(248,113,113,.35); background: rgba(248,113,113,.06); }
+      #vision-plan-card { grid-column: 1 / -1; }
+      .vp-summary { font-size: 15px; font-weight: 500; margin-bottom: 12px; }
+      .vp-steps { display: flex; flex-direction: column; gap: 8px; }
+      .vstep { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--background); }
+      .vstep-idx { width: 24px; height: 24px; border-radius: 999px; background: var(--border); color: var(--foreground); display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; flex-shrink: 0; }
+      .vstep-tool { font-weight: 600; font-size: 13.5px; }
+      .vstep-label { color: var(--muted); font-size: 13px; }
+      .vstep-coords { margin-left: auto; font-size: 12px; color: var(--muted-foreground); }
+      .vstep-clarify { border-color: rgba(245,158,11,.4); background: rgba(245,158,11,.06); color: #fbbf24; }
+      .vp-section-title { margin: 16px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted-foreground); }
+      .vp-targets { display: flex; gap: 8px; flex-wrap: wrap; }
+      .vp-history { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
+      .hist-warn { color: #fbbf24; }
+      .hist-ok { color: var(--muted); }
+      .vp-raw-details { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 10px; }
+      .vp-raw-details summary { cursor: pointer; font-size: 12.5px; color: var(--muted-foreground); user-select: none; }
+      .vp-raw-pre { margin: 10px 0 0; padding: 12px; background: var(--background); border: 1px solid var(--border); border-radius: var(--radius); font-size: 12px; white-space: pre-wrap; word-break: break-word; overflow: visible; }
+    </style>
+    <div class="vision-grid">
+      <div class="card">
+        <div class="section-head">
+          <h2>Camera</h2>
+          <div class="vision-badges">
+            <span class="badge warn" id="vb-camera">camera: checking</span>
+            <span class="badge warn" id="vb-calib">uncalibrated</span>
+            <span class="badge bad" id="vb-vlm">vlm: checking</span>
+          </div>
+        </div>
+        <div class="toolbar" style="margin-bottom:12px">
+          <button id="vision-refresh">Refresh frame</button>
+          <button id="vision-calibrate">Calibrate ArUco</button>
+          <label class="live-toggle"><input type="checkbox" id="vision-grid" checked> Metric grid</label>
+          <label class="live-toggle"><input type="checkbox" id="vision-overlay" checked> Plan overlay</label>
+        </div>
+        <div class="vision-frame-wrap">
+          <img id="vision-frame" src="/api/vision/frame.jpg?grid=1&overlay=1" alt="Overhead workspace">
+        </div>
+        <div id="vision-click-mm" class="vision-caption mono">Click image to read table (X, Y) mm</div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <h2>Command</h2>
+          <span class="muted">Ctrl/Cmd+Enter to plan</span>
+        </div>
+        <textarea id="vision-prompt" class="vision-textarea" rows="3" placeholder="e.g. Pick up the blue box and put it on the right side"></textarea>
+        <div class="vision-chips">
+          <button type="button" class="vchip">Pick up the blue box and put it on the right side</button>
+          <button type="button" class="vchip">Hover over the blue box</button>
+          <button type="button" class="vchip">Wave hello</button>
+          <button type="button" class="vchip">Go home</button>
+        </div>
+        <div class="toolbar" style="margin-bottom:8px">
+          <button id="vision-plan" class="primary" style="flex:1">Plan (VLM)</button>
+        </div>
+        <div id="vision-clarify-wrap" hidden style="margin-bottom:8px">
+          <div class="vp-section-title">Clarification</div>
+          <div id="vision-clarify-q" class="muted" style="margin-bottom:6px"></div>
+          <div style="display:flex; gap:8px">
+            <input type="text" id="vision-clarify-a" style="flex:1" placeholder="Your answer to the planner...">
+            <button id="vision-clarify-send" class="primary">Respond</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <button id="vision-exec-dry" disabled>Dry-run</button>
+          <button id="vision-exec-live" class="primary" disabled>Execute on arm</button>
+          <label class="live-toggle"><input type="checkbox" id="vision-verify"> Verify loop</label>
+          <button id="vision-stop" class="danger" style="margin-left:auto">Stop</button>
+        </div>
+        <div id="vision-status" class="vision-status">idle</div>
+      </div>
+
+      <div class="card" id="vision-plan-card">
+        <div class="section-head">
+          <h2>Plan</h2>
+          <div class="vision-badges">
+            <span class="badge" id="vp-valid">none</span>
+            <span class="badge" id="vp-elapsed" hidden></span>
+            <span class="badge" id="vp-source" hidden></span>
+          </div>
+        </div>
+        <div id="vp-summary" class="vp-summary muted">No plan yet. Enter a command and click Plan (VLM).</div>
+        <div id="vp-steps" class="vp-steps"></div>
+        <div id="vp-targets-wrap" hidden>
+          <div class="vp-section-title">Targets</div>
+          <div id="vp-targets" class="vp-targets"></div>
+        </div>
+        <div id="vp-history-wrap" hidden>
+          <div class="vp-section-title">Execution history</div>
+          <ol id="vp-history" class="vp-history mono"></ol>
+        </div>
+        <details class="vp-raw-details" id="vp-raw-details" hidden>
+          <summary>Raw JSON</summary>
+          <pre id="vp-raw" class="vp-raw-pre mono"></pre>
+        </details>
+      </div>
     </div>
   </section>
 
@@ -1708,6 +1844,8 @@ document.querySelectorAll(".tabs .tab").forEach(btn => {
     $("tab-control").hidden = btn.dataset.tab !== "control";
     $("tab-replays").hidden = btn.dataset.tab !== "replays";
     $("tab-3d").hidden = btn.dataset.tab !== "3d";
+    $("tab-vision").hidden = btn.dataset.tab !== "vision";
+    if (btn.dataset.tab === "vision") refreshVision();
   });
 });
 
@@ -2016,6 +2154,301 @@ setInterval(pollState, 150);
 setInterval(pollTelemetry, 1000);
 pollState();
 fetchReplays();
+
+// ---- Vision & Plain-Language tab ----
+let visionPollTimer = null;
+function visionFrameUrl() {
+  const g = $("vision-grid").checked ? 1 : 0;
+  const o = $("vision-overlay").checked ? 1 : 0;
+  return `/api/vision/frame.jpg?grid=${g}&overlay=${o}&t=${Date.now()}`;
+}
+function setStatus(text, kind = "idle") {
+  const el = $("vision-status");
+  el.textContent = text;
+  el.className = "vision-status" + (kind === "idle" ? "" : " " + kind);
+}
+function setBadge(el, text, cls) {
+  el.textContent = text;
+  el.className = "badge" + (cls ? " " + cls : "");
+}
+function renderHistory(history) {
+  const wrap = $("vp-history-wrap");
+  const list = $("vp-history");
+  list.textContent = "";
+  if (!Array.isArray(history) || !history.length) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  history.forEach(item => {
+    const li = document.createElement("li");
+    const act = item.action || "step";
+    let detail = "";
+    if (act === "monitor") {
+      const warn = (item.warnings || []).join("; ");
+      detail = item.step ? ` ${item.step}: ${warn || "ok"}` : (warn ? ` ${warn}` : " ok");
+      li.className = item.needs_adjustment ? "hist-warn" : "hist-ok";
+    } else if (act === "go" && item.targets) {
+      const parts = Object.entries(item.targets).map(([k, v]) => `${k.replace("shoulder_", "").replace("_flex", "")}:${v}`);
+      detail = ` (${parts.join(", ")})`;
+      if (item.status && item.status.warnings && item.status.warnings.length) {
+        detail += ` ⚠ ${item.status.warnings.join("; ")}`;
+        li.className = "hist-warn";
+      }
+    } else if (act === "pick" || act === "place") {
+      detail = ` (${item.x}, ${item.y}) mm`;
+    } else if (act === "move_ee" && item.xyz_mm) {
+      detail = ` -> (${item.xyz_mm.join(", ")}) mm`;
+    } else if (act === "replay" && item.name) {
+      detail = ` "${item.name}"`;
+    }
+    li.textContent = `${act}${detail}${item.dry_run ? " [dry]" : ""}`;
+    list.appendChild(li);
+  });
+}
+function renderPlan(d) {
+  const c = d.compiled || {};
+  const valid = Boolean(c.valid);
+  $("vp-summary").textContent = c.summary || (c.has_clarify ? "Clarification needed" : "Plan");
+  $("vp-summary").classList.toggle("muted", !c.summary);
+  setBadge($("vp-valid"), valid ? "valid" : (c.has_clarify ? "clarify" : "invalid"), valid ? "ok" : (c.has_clarify ? "warn" : "bad"));
+  if (d.elapsed_s != null) {
+    $("vp-elapsed").hidden = false;
+    setBadge($("vp-elapsed"), `${d.elapsed_s}s`, "");
+  } else {
+    $("vp-elapsed").hidden = true;
+  }
+  if (d.homography_source) {
+    $("vp-source").hidden = false;
+    setBadge($("vp-source"), d.homography_source, "");
+  } else {
+    $("vp-source").hidden = true;
+  }
+
+  const stepsEl = $("vp-steps");
+  stepsEl.textContent = "";
+  (c.steps || []).forEach((st, i) => {
+    const row = document.createElement("div");
+    row.className = "vstep" + (st.tool === "clarify" ? " vstep-clarify" : "");
+
+    const idx = document.createElement("span");
+    idx.className = "vstep-idx";
+    idx.textContent = String(i + 1);
+    row.appendChild(idx);
+
+    const tool = document.createElement("span");
+    tool.className = "vstep-tool";
+    tool.textContent = st.tool || "step";
+    row.appendChild(tool);
+
+    const lbl = document.createElement("span");
+    lbl.className = "vstep-label";
+    if (st.tool === "run_replay") lbl.textContent = st.name || "";
+    else if (st.tool === "clarify") lbl.textContent = st.question || "";
+    else lbl.textContent = st.label || "";
+    row.appendChild(lbl);
+
+    const coords = document.createElement("span");
+    coords.className = "vstep-coords mono";
+    const parts = [];
+    if (Array.isArray(st.xy_mm)) parts.push(`(${st.xy_mm[0]}, ${st.xy_mm[1]}) mm`);
+    if (Array.isArray(st.px)) parts.push(`[${st.px[0]}, ${st.px[1]} px]`);
+    if (st.ik_preview && st.ik_preview.pitch_used_deg != null) parts.push(`pitch ${st.ik_preview.pitch_used_deg}°`);
+    coords.textContent = parts.join("  ");
+    row.appendChild(coords);
+
+    const badge = document.createElement("span");
+    if (st.tool === "clarify") setBadge(badge, "ask", "warn");
+    else if (st.valid) setBadge(badge, "ok", "ok");
+    else setBadge(badge, st.error || "invalid", "bad");
+    row.appendChild(badge);
+
+    stepsEl.appendChild(row);
+  });
+
+  const targetsWrap = $("vp-targets-wrap");
+  const targetsEl = $("vp-targets");
+  targetsEl.textContent = "";
+  const targetsList = c.targets || [];
+  if (targetsList.length) {
+    targetsWrap.hidden = false;
+    targetsList.forEach(t => {
+      const b = document.createElement("span");
+      const xy = Array.isArray(t.xy_mm) ? ` (${t.xy_mm[0]}, ${t.xy_mm[1]}) mm` : "";
+      setBadge(b, `${t.label || "target"}${xy}`, "");
+      targetsEl.appendChild(b);
+    });
+  } else {
+    targetsWrap.hidden = true;
+  }
+
+  $("vp-raw").textContent = JSON.stringify(c, null, 2);
+  $("vp-raw-details").hidden = false;
+  $("vision-exec-dry").disabled = !valid;
+  $("vision-exec-live").disabled = !valid;
+
+  // Show the clarification response box when the planner asks a question.
+  const clarifyWrap = $("vision-clarify-wrap");
+  if (c.has_clarify) {
+    const q = (c.steps || []).find(s => s.tool === "clarify");
+    $("vision-clarify-q").textContent = q ? (q.question || "") : "";
+    clarifyWrap.hidden = false;
+  } else {
+    clarifyWrap.hidden = true;
+  }
+}
+async function refreshVision(refreshFrame = true) {
+  if (refreshFrame) $("vision-frame").src = visionFrameUrl();
+  try {
+    const r = await fetch("/api/vision/status");
+    const s = await r.json();
+    const cam = s.camera || {};
+    setBadge($("vb-camera"), `camera: ${cam.mode || "?"}`, cam.mode === "live" ? "ok" : "warn");
+    setBadge($("vb-calib"), cam.calibrated ? `calibrated (${cam.reproj_error_mm ?? 0} mm)` : "uncalibrated", cam.calibrated ? "ok" : "warn");
+    setBadge($("vb-vlm"), `vlm: ${s.vlm_online ? "online" : "offline"}`, s.vlm_online ? "ok" : "bad");
+    if (s.running) setStatus("executing...", "work");
+    else if (s.error) setStatus("error: " + s.error, "err");
+    if (!s.running && Array.isArray(s.last_history) && s.last_history.length) {
+      renderHistory(s.last_history);
+    }
+    return s;
+  } catch (e) {
+    setBadge($("vb-camera"), "vision offline", "bad");
+    return null;
+  }
+}
+document.querySelectorAll(".vchip").forEach(btn => {
+  btn.addEventListener("click", () => {
+    $("vision-prompt").value = btn.textContent;
+    $("vision-prompt").focus();
+  });
+});
+$("vision-prompt").addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    $("vision-plan").click();
+  }
+});
+$("vision-refresh").addEventListener("click", () => refreshVision(true));
+$("vision-grid").addEventListener("change", () => { $("vision-frame").src = visionFrameUrl(); });
+$("vision-overlay").addEventListener("change", () => { $("vision-frame").src = visionFrameUrl(); });
+$("vision-calibrate").addEventListener("click", async () => {
+  setStatus("calibrating ArUco...", "work");
+  const r = await fetch("/api/vision/calibrate", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  const d = await r.json();
+  setStatus(r.ok ? `calibrated (reproj=${d.reproj_error_mm} mm)` : `calibration failed: ${d.error}`, r.ok ? "ok" : "err");
+  refreshVision(true);
+});
+$("vision-frame").addEventListener("click", async (e) => {
+  const img = $("vision-frame");
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height || !img.naturalWidth) return;
+  const u = (e.clientX - rect.left) * (img.naturalWidth / rect.width);
+  const v = (e.clientY - rect.top) * (img.naturalHeight / rect.height);
+  const r = await fetch("/api/vision/pixel_to_mm", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ u, v }),
+  });
+  const d = await r.json();
+  $("vision-click-mm").textContent = r.ok
+    ? `(${u.toFixed(0)}, ${v.toFixed(0)}) px -> (${d.x_mm}, ${d.y_mm}) mm [${d.source}]`
+    : (d.error || "projection error");
+});
+$("vision-plan").addEventListener("click", async () => {
+  const instruction = $("vision-prompt").value.trim();
+  if (!instruction) return;
+  const btn = $("vision-plan");
+  btn.disabled = true;
+  btn.textContent = "Planning…";
+  $("vision-exec-dry").disabled = true;
+  $("vision-exec-live").disabled = true;
+  renderHistory([]);
+  setStatus("Planning with Qwen3-VL…", "work");
+  try {
+    const r = await fetch("/api/vision/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instruction }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      setStatus("plan failed: " + (d.error || r.status), "err");
+      return;
+    }
+    renderPlan(d);
+    const valid = Boolean(d.compiled && d.compiled.valid);
+    setStatus(valid ? `Planned in ${d.elapsed_s}s — ready to execute` : `Planned in ${d.elapsed_s}s (${d.compiled && d.compiled.has_clarify ? "clarification needed" : "invalid plan"})`, valid ? "ok" : "err");
+    $("vision-frame").src = visionFrameUrl();
+  } catch (e) {
+    setStatus("plan request failed: " + e.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Plan (VLM)";
+  }
+});
+$("vision-clarify-send").addEventListener("click", async () => {
+  const response = $("vision-clarify-a").value.trim();
+  if (!response) return;
+  setStatus("Re-planning with your answer…", "work");
+  try {
+    const r = await fetch("/api/vision/clarify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      setStatus("clarify failed: " + (d.error || r.status), "err");
+      return;
+    }
+    renderPlan(d);
+    $("vision-clarify-a").value = "";
+    const valid = Boolean(d.compiled && d.compiled.valid);
+    setStatus(valid
+      ? `Re-planned in ${d.elapsed_s}s — ready to execute`
+      : `Re-planned (${d.compiled && d.compiled.has_clarify ? "still needs clarification" : "invalid"})`, valid ? "ok" : "warn");
+  } catch (e) {
+    setStatus("clarify request failed: " + e.message, "err");
+  }
+});
+async function pollVisionExec() {
+  if (visionPollTimer) clearInterval(visionPollTimer);
+  visionPollTimer = setInterval(async () => {
+    const s = await refreshVision(false);
+    if (!s || !s.running) {
+      clearInterval(visionPollTimer);
+      visionPollTimer = null;
+      if (s && !s.error) setStatus("Done", "ok");
+      $("vision-frame").src = visionFrameUrl();
+    }
+  }, 500);
+}
+async function runVisionExec(dryRun) {
+  const verify = $("vision-verify").checked;
+  setStatus(dryRun ? "Running dry-run…" : "Executing on arm…", "work");
+  const r = await fetch("/api/vision/execute", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ dry_run: dryRun, verify }),
+  });
+  const d = await r.json();
+  if (!r.ok) {
+    setStatus(d.error || "execute failed", "err");
+    return;
+  }
+  pollVisionExec();
+}
+$("vision-exec-dry").addEventListener("click", () => runVisionExec(true));
+$("vision-exec-live").addEventListener("click", () => runVisionExec(false));
+$("vision-stop").addEventListener("click", async () => {
+  if (visionPollTimer) { clearInterval(visionPollTimer); visionPollTimer = null; }
+  await fetch("/api/vision/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  setStatus("stopped", "err");
+});
+setInterval(() => {
+  if (!$("tab-vision").hidden) refreshVision(false);
+}, 5000);
 </script>
 
 <script type="importmap">
@@ -2555,6 +2988,70 @@ CONTROLLER_HTML = r"""<!doctype html>
 """
 
 
+VISION_LOCK = threading.Lock()
+VISION_STATE = {
+    "camera": None,
+    "last_frame": None,
+    "last_instruction": "",
+    "last_compiled": None,
+    "last_overlay": None,
+    "last_history": [],
+    "running": False,
+    "error": None,
+}
+VLM_BASE_URL = os.environ.get("VLM_BASE_URL", "http://127.0.0.1:8080")
+
+
+def _get_camera_service():
+    with VISION_LOCK:
+        if VISION_STATE["camera"] is None:
+            VISION_STATE["camera"] = CameraService()
+        return VISION_STATE["camera"]
+
+
+def _vlm_online() -> bool:
+    try:
+        r = requests.get(f"{VLM_BASE_URL.rstrip('/')}/health", timeout=0.6)
+        return r.status_code == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _vision_status() -> dict:
+    cam = _get_camera_service().status()
+    with VISION_LOCK:
+        compiled = VISION_STATE["last_compiled"]
+        return {
+            "camera": cam,
+            "vlm_online": _vlm_online(),
+            "running": bool(VISION_STATE["running"]),
+            "error": VISION_STATE["error"],
+            "last_instruction": VISION_STATE["last_instruction"],
+            "last_plan": compiled,
+            "last_history": VISION_STATE["last_history"],
+        }
+
+
+def _vision_frame_jpeg(show_grid: bool = True, show_overlay: bool = True) -> bytes:
+    cam = _get_camera_service()
+    frame = cam.grab_frame()
+    H, _ = load_homography(frame.shape[1], frame.shape[0])
+    with VISION_LOCK:
+        VISION_STATE["last_frame"] = frame.copy()
+        compiled = VISION_STATE["last_compiled"] if show_overlay else None
+    vis = frame.copy()
+    if show_grid:
+        vis = draw_metric_grid(vis, H)
+    if compiled is not None:
+        tmp_path = Path("/tmp/arms_vision_overlay.jpg")
+        render_overlay(vis, compiled, tmp_path)
+        rendered = cv2.imread(str(tmp_path))
+        if rendered is not None:
+            vis = rendered
+    ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    return buf.tobytes() if ok else b""
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ArmConsole/1.0"
 
@@ -2576,7 +3073,10 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+        if path in ("/", "/index.html"):
             body = INDEX_HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -2584,10 +3084,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path == "/api/state":
+        if path == "/api/state":
             self._send_json(get_state())
             return
-        if self.path == "/controller":
+        if path == "/controller":
             body = CONTROLLER_HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -2595,17 +3095,31 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path == "/api/pad":
+        if path == "/api/pad":
             self._send_json(get_pad_state())
             return
-        if self.path == "/api/telemetry":
+        if path == "/api/telemetry":
             self._send_json(get_telemetry())
             return
-        if self.path == "/api/replays":
+        if path == "/api/replays":
             self._send_json({"replays": get_replays(), "state": get_replay_status()})
             return
-        if self.path.startswith("/vendor/"):
-            rel = self.path[len("/vendor/"):]
+        if path == "/api/vision/status":
+            self._send_json(_vision_status())
+            return
+        if path == "/api/vision/frame.jpg":
+            show_grid = qs.get("grid", ["1"])[0] != "0"
+            show_overlay = qs.get("overlay", ["1"])[0] != "0"
+            body = _vision_frame_jpeg(show_grid=show_grid, show_overlay=show_overlay)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.startswith("/vendor/"):
+            rel = path[len("/vendor/"):]
             if ".." in rel:
                 self._send_json({"error": "not found"}, 404)
                 return
@@ -2659,6 +3173,128 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/replays/stop":
                 stop_motion()
                 self._send_json(get_state())
+                return
+            if self.path == "/api/vision/calibrate":
+                try:
+                    res = _get_camera_service().calibrate(persist=True)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                    return
+                self._send_json(res)
+                return
+            if self.path == "/api/vision/pixel_to_mm":
+                u = float(data.get("u", 0.0))
+                v = float(data.get("v", 0.0))
+                frame = _get_camera_service().grab_frame()
+                H, src = load_homography(frame.shape[1], frame.shape[0])
+                x_mm, y_mm = cam_pixel_to_table_mm(H, u, v)
+                self._send_json({"x_mm": x_mm, "y_mm": y_mm, "source": src})
+                return
+            if self.path == "/api/vision/plan":
+                instruction = str(data.get("instruction") or "").strip()
+                if not instruction:
+                    self._send_json({"error": "instruction is required"}, 400)
+                    return
+                frame = _get_camera_service().grab_frame()
+                H, src = load_homography(frame.shape[1], frame.shape[0])
+                vlm_res = plan_from_image(frame, instruction, vlm_url=f"{VLM_BASE_URL.rstrip('/')}/v1/chat/completions")
+                compiled = compile_plan(vlm_res["plan"], frame.shape, H)
+                save_run_log(instruction, frame, vlm_res, compiled, [], src)
+                with VISION_LOCK:
+                    VISION_STATE["last_frame"] = frame
+                    VISION_STATE["last_instruction"] = instruction
+                    VISION_STATE["last_compiled"] = compiled
+                    VISION_STATE["error"] = None
+                self._send_json({"elapsed_s": vlm_res["elapsed_s"], "compiled": compiled, "homography_source": src})
+                return
+            if self.path == "/api/vision/clarify":
+                response = str(data.get("response") or "").strip()
+                if not response:
+                    self._send_json({"error": "response is required"}, 400)
+                    return
+                with VISION_LOCK:
+                    instruction = VISION_STATE["last_instruction"]
+                    frame = VISION_STATE["last_frame"]
+                    compiled = VISION_STATE["last_compiled"]
+                if not instruction or frame is None or not (compiled or {}).get("has_clarify"):
+                    self._send_json({"error": "no clarification pending"}, 400)
+                    return
+                question = ""
+                for s in (compiled or {}).get("steps", []):
+                    if s.get("tool") == "clarify":
+                        question = str(s.get("question") or "")
+                        break
+                followup = (
+                    f'The planner previously asked: "{question}"\n'
+                    f'The user answered: "{response}"\n'
+                    "Re-plan now using the user's answer. Do not ask for clarification again."
+                )
+                H, src = load_homography(frame.shape[1], frame.shape[0])
+                vlm_res = plan_from_image(frame, instruction, vlm_url=f"{VLM_BASE_URL.rstrip('/')}/v1/chat/completions", followup=followup)
+                compiled = compile_plan(vlm_res["plan"], frame.shape, H)
+                save_run_log(instruction, frame, vlm_res, compiled, [], src)
+                with VISION_LOCK:
+                    VISION_STATE["last_compiled"] = compiled
+                    VISION_STATE["error"] = None
+                self._send_json({"elapsed_s": vlm_res["elapsed_s"], "compiled": compiled, "homography_source": src})
+                return
+            if self.path == "/api/vision/execute":
+                dry_run = bool(data.get("dry_run", True))
+                verify = bool(data.get("verify", False))
+                with VISION_LOCK:
+                    if VISION_STATE["running"]:
+                        self._send_json({"error": "vision execution already running"}, 409)
+                        return
+                    compiled = VISION_STATE["last_compiled"]
+                    instruction = VISION_STATE["last_instruction"]
+                if not compiled or not compiled.get("valid"):
+                    self._send_json({"error": "no valid compiled plan to execute"}, 400)
+                    return
+                if not dry_run:
+                    err = connect()
+                    if err:
+                        self._send_json({"error": err}, 503)
+                        return
+
+                def _worker():
+                    with VISION_LOCK:
+                        VISION_STATE["running"] = True
+                        VISION_STATE["error"] = None
+                    try:
+                        if verify:
+                            res = run_closed_loop(
+                                instruction,
+                                lambda: _get_camera_service().grab_frame(),
+                                arm_url=f"http://{HOST}:{PORT}",
+                                vlm_url=f"{VLM_BASE_URL.rstrip('/')}/v1/chat/completions",
+                                dry_run=dry_run,
+                                regrasp=True,
+                            )
+                            hist = res.get("history", [])
+                        else:
+                            cam_frame = _get_camera_service().grab_frame()
+                            H, _src = load_homography(cam_frame.shape[1], cam_frame.shape[0])
+                            cam = {
+                                "frame_provider": lambda: _get_camera_service().grab_frame(),
+                                "vlm_url": f"{VLM_BASE_URL.rstrip('/')}/v1/chat/completions",
+                                "H": H,
+                            }
+                            hist = execute_plan(compiled, arm_url=f"http://{HOST}:{PORT}", dry_run=dry_run, cam=cam)
+                        with VISION_LOCK:
+                            VISION_STATE["last_history"] = hist
+                    except Exception as exc:  # noqa: BLE001
+                        with VISION_LOCK:
+                            VISION_STATE["error"] = f"{type(exc).__name__}: {exc}"
+                    finally:
+                        with VISION_LOCK:
+                            VISION_STATE["running"] = False
+
+                threading.Thread(target=_worker, daemon=True).start()
+                self._send_json({"ok": True, "dry_run": dry_run, "verify": verify})
+                return
+            if self.path == "/api/vision/stop":
+                stop_motion()
+                self._send_json({"ok": True})
                 return
             if self.path in (
                 "/api/go", "/api/jog", "/api/hold", "/api/relax", "/api/stop", "/api/home",

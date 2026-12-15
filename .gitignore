@@ -5,3 +5,6 @@ __pycache__/
 config/calibration/*.bak-*
 config/calibration/limits_tested.json
 config/calibration/manual_limits.json
+.llama/
+.models/
+.vlm_logs/
