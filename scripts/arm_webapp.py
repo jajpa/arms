@@ -23,7 +23,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import cv2
-import numpy as np
 import requests
 
 from lerobot.motors import Motor, MotorCalibration, MotorNormMode, SerialMotorsBus
@@ -32,17 +31,18 @@ from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arm_config import load_config, load_replays, save_replays  # noqa: E402
 from camera import (  # noqa: E402
+    CameraOffline,
     CameraService,
     draw_metric_grid,
     pixel_to_table_mm as cam_pixel_to_table_mm,
 )
 from vlm_agent import (  # noqa: E402
     compile_plan,
+    draw_overlay,
+    execute_closed_loop,
     execute_plan,
     load_homography,
     plan_from_image,
-    render_overlay,
-    run_closed_loop,
     save_run_log,
 )
 from xbox_teleop import Pad  # noqa: E402
@@ -906,7 +906,6 @@ def _block_joint(r, joint, present_raw, direction, load_pct, error_deg):
     except Exception as e:  # noqa: BLE001
         print(f"[contact] failed to hold {joint}: {e}", flush=True)
     limit_deg = normalized_from_raw(joint, goal_raw, cal) if cal else 0.0
-    now = time.time()
     event = {
         "joint": joint,
         "direction": "increase" if direction > 0 else "decrease",
@@ -1417,7 +1416,7 @@ INDEX_HTML = r"""<!doctype html>
           <label class="live-toggle"><input type="checkbox" id="vision-overlay" checked> Plan overlay</label>
         </div>
         <div class="vision-frame-wrap">
-          <img id="vision-frame" src="/api/vision/frame.jpg?grid=1&overlay=1" alt="Overhead workspace">
+          <img id="vision-frame" alt="Overhead workspace">
         </div>
         <div id="vision-click-mm" class="vision-caption mono">Click image to read table (X, Y) mm</div>
       </div>
@@ -2333,11 +2332,19 @@ $("vision-refresh").addEventListener("click", () => refreshVision(true));
 $("vision-grid").addEventListener("change", () => { $("vision-frame").src = visionFrameUrl(); });
 $("vision-overlay").addEventListener("change", () => { $("vision-frame").src = visionFrameUrl(); });
 $("vision-calibrate").addEventListener("click", async () => {
+  const btn = $("vision-calibrate");
+  btn.disabled = true;
   setStatus("calibrating ArUco...", "work");
-  const r = await fetch("/api/vision/calibrate", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-  const d = await r.json();
-  setStatus(r.ok ? `calibrated (reproj=${d.reproj_error_mm} mm)` : `calibration failed: ${d.error}`, r.ok ? "ok" : "err");
-  refreshVision(true);
+  try {
+    const r = await fetch("/api/vision/calibrate", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const d = await r.json();
+    setStatus(r.ok ? `calibrated (reproj=${d.reproj_error_mm} mm)` : `calibration failed: ${d.error}`, r.ok ? "ok" : "err");
+  } catch (e) {
+    setStatus("calibration request failed: " + e.message, "err");
+  } finally {
+    btn.disabled = false;
+    refreshVision(true);
+  }
 });
 $("vision-frame").addEventListener("click", async (e) => {
   const img = $("vision-frame");
@@ -2414,12 +2421,19 @@ $("vision-clarify-send").addEventListener("click", async () => {
 });
 async function pollVisionExec() {
   if (visionPollTimer) clearInterval(visionPollTimer);
+  let failures = 0;
   visionPollTimer = setInterval(async () => {
     const s = await refreshVision(false);
-    if (!s || !s.running) {
+    if (!s) {
+      // A dropped status request does not mean the run finished.
+      if (++failures >= 6) setStatus("status unavailable; the run may still be active", "err");
+      return;
+    }
+    failures = 0;
+    if (!s.running) {
       clearInterval(visionPollTimer);
       visionPollTimer = null;
-      if (s && !s.error) setStatus("Done", "ok");
+      if (!s.error) setStatus("Done", "ok");
       $("vision-frame").src = visionFrameUrl();
     }
   }, 500);
@@ -2427,14 +2441,19 @@ async function pollVisionExec() {
 async function runVisionExec(dryRun) {
   const verify = $("vision-verify").checked;
   setStatus(dryRun ? "Running dry-run…" : "Executing on arm…", "work");
-  const r = await fetch("/api/vision/execute", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ dry_run: dryRun, verify }),
-  });
-  const d = await r.json();
-  if (!r.ok) {
-    setStatus(d.error || "execute failed", "err");
+  try {
+    const r = await fetch("/api/vision/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dry_run: dryRun, verify }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      setStatus(d.error || "execute failed", "err");
+      return;
+    }
+  } catch (e) {
+    setStatus("execute request failed: " + e.message, "err");
     return;
   }
   pollVisionExec();
@@ -2991,15 +3010,21 @@ CONTROLLER_HTML = r"""<!doctype html>
 VISION_LOCK = threading.Lock()
 VISION_STATE = {
     "camera": None,
-    "last_frame": None,
+    # The approved plan and the frame/VLM response it was made from.
+    "plan_frame": None,
+    "plan_live": False,
+    "plan_vlm": None,
+    "plan_h_src": "",
     "last_instruction": "",
     "last_compiled": None,
-    "last_overlay": None,
     "last_history": [],
     "running": False,
     "error": None,
 }
+# Set by any stop / manual override; a running vision plan aborts before its next move.
+VISION_CANCEL = threading.Event()
 VLM_BASE_URL = os.environ.get("VLM_BASE_URL", "http://127.0.0.1:8080")
+VLM_CHAT_URL = f"{VLM_BASE_URL.rstrip('/')}/v1/chat/completions"
 
 
 def _get_camera_service():
@@ -3019,11 +3044,12 @@ def _vlm_online() -> bool:
 
 def _vision_status() -> dict:
     cam = _get_camera_service().status()
+    vlm_online = _vlm_online()
     with VISION_LOCK:
         compiled = VISION_STATE["last_compiled"]
         return {
             "camera": cam,
-            "vlm_online": _vlm_online(),
+            "vlm_online": vlm_online,
             "running": bool(VISION_STATE["running"]),
             "error": VISION_STATE["error"],
             "last_instruction": VISION_STATE["last_instruction"],
@@ -3034,20 +3060,14 @@ def _vision_status() -> dict:
 
 def _vision_frame_jpeg(show_grid: bool = True, show_overlay: bool = True) -> bytes:
     cam = _get_camera_service()
-    frame = cam.grab_frame()
-    H, _ = load_homography(frame.shape[1], frame.shape[0])
+    vis = cam.grab_frame()
     with VISION_LOCK:
-        VISION_STATE["last_frame"] = frame.copy()
         compiled = VISION_STATE["last_compiled"] if show_overlay else None
-    vis = frame.copy()
     if show_grid:
+        H, _ = load_homography(vis.shape[1], vis.shape[0])
         vis = draw_metric_grid(vis, H)
     if compiled is not None:
-        tmp_path = Path("/tmp/arms_vision_overlay.jpg")
-        render_overlay(vis, compiled, tmp_path)
-        rendered = cv2.imread(str(tmp_path))
-        if rendered is not None:
-            vis = rendered
+        vis = draw_overlay(vis, compiled)
     ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
     return buf.tobytes() if ok else b""
 
@@ -3177,7 +3197,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/vision/calibrate":
                 try:
                     res = _get_camera_service().calibrate(persist=True)
-                except ValueError as exc:
+                except (ValueError, CameraOffline) as exc:
                     self._send_json({"error": str(exc)}, 400)
                     return
                 self._send_json(res)
@@ -3195,16 +3215,22 @@ class Handler(BaseHTTPRequestHandler):
                 if not instruction:
                     self._send_json({"error": "instruction is required"}, 400)
                     return
-                frame = _get_camera_service().grab_frame()
+                cam = _get_camera_service()
+                frame = cam.grab_frame()
+                live = cam.mode == "live"
                 H, src = load_homography(frame.shape[1], frame.shape[0])
-                vlm_res = plan_from_image(frame, instruction, vlm_url=f"{VLM_BASE_URL.rstrip('/')}/v1/chat/completions")
+                vlm_res = plan_from_image(frame, instruction, vlm_url=VLM_CHAT_URL)
                 compiled = compile_plan(vlm_res["plan"], frame.shape, H)
-                save_run_log(instruction, frame, vlm_res, compiled, [], src)
                 with VISION_LOCK:
-                    VISION_STATE["last_frame"] = frame
-                    VISION_STATE["last_instruction"] = instruction
-                    VISION_STATE["last_compiled"] = compiled
-                    VISION_STATE["error"] = None
+                    VISION_STATE.update({
+                        "plan_frame": frame,
+                        "plan_live": live,
+                        "plan_vlm": vlm_res,
+                        "plan_h_src": src,
+                        "last_instruction": instruction,
+                        "last_compiled": compiled,
+                        "error": None,
+                    })
                 self._send_json({"elapsed_s": vlm_res["elapsed_s"], "compiled": compiled, "homography_source": src})
                 return
             if self.path == "/api/vision/clarify":
@@ -3214,7 +3240,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with VISION_LOCK:
                     instruction = VISION_STATE["last_instruction"]
-                    frame = VISION_STATE["last_frame"]
+                    frame = VISION_STATE["plan_frame"]
                     compiled = VISION_STATE["last_compiled"]
                 if not instruction or frame is None or not (compiled or {}).get("has_clarify"):
                     self._send_json({"error": "no clarification pending"}, 400)
@@ -3230,69 +3256,77 @@ class Handler(BaseHTTPRequestHandler):
                     "Re-plan now using the user's answer. Do not ask for clarification again."
                 )
                 H, src = load_homography(frame.shape[1], frame.shape[0])
-                vlm_res = plan_from_image(frame, instruction, vlm_url=f"{VLM_BASE_URL.rstrip('/')}/v1/chat/completions", followup=followup)
+                vlm_res = plan_from_image(frame, instruction, vlm_url=VLM_CHAT_URL, followup=followup)
                 compiled = compile_plan(vlm_res["plan"], frame.shape, H)
-                save_run_log(instruction, frame, vlm_res, compiled, [], src)
                 with VISION_LOCK:
-                    VISION_STATE["last_compiled"] = compiled
-                    VISION_STATE["error"] = None
+                    VISION_STATE.update({"plan_vlm": vlm_res, "plan_h_src": src, "last_compiled": compiled, "error": None})
                 self._send_json({"elapsed_s": vlm_res["elapsed_s"], "compiled": compiled, "homography_source": src})
                 return
             if self.path == "/api/vision/execute":
                 dry_run = bool(data.get("dry_run", True))
                 verify = bool(data.get("verify", False))
-                with VISION_LOCK:
-                    if VISION_STATE["running"]:
-                        self._send_json({"error": "vision execution already running"}, 409)
-                        return
-                    compiled = VISION_STATE["last_compiled"]
-                    instruction = VISION_STATE["last_instruction"]
-                if not compiled or not compiled.get("valid"):
-                    self._send_json({"error": "no valid compiled plan to execute"}, 400)
-                    return
                 if not dry_run:
                     err = connect()
                     if err:
                         self._send_json({"error": err}, 503)
                         return
+                with VISION_LOCK:
+                    if VISION_STATE["running"]:
+                        self._send_json({"error": "vision execution already running"}, 409)
+                        return
+                    compiled = VISION_STATE["last_compiled"]
+                    if not compiled or not compiled.get("valid"):
+                        self._send_json({"error": "no valid compiled plan to execute"}, 400)
+                        return
+                    if not dry_run and not VISION_STATE["plan_live"]:
+                        self._send_json({"error": "plan was made from a synthetic frame (camera offline); re-plan with the live camera"}, 409)
+                        return
+                    instruction = VISION_STATE["last_instruction"]
+                    plan_frame = VISION_STATE["plan_frame"]
+                    plan_vlm = VISION_STATE["plan_vlm"]
+                    h_src = VISION_STATE["plan_h_src"]
+                    VISION_STATE.update({"running": True, "error": None, "last_history": []})
+                    VISION_CANCEL.clear()
 
                 def _worker():
-                    with VISION_LOCK:
-                        VISION_STATE["running"] = True
-                        VISION_STATE["error"] = None
+                    H, _ = load_homography(plan_frame.shape[1], plan_frame.shape[0])
+                    svc = _get_camera_service()
+                    # A live run must never localize or verify on the synthetic fallback frame.
+                    frame_provider = lambda: svc.grab_frame(require_live=not dry_run)  # noqa: E731
+                    arm_url = f"http://{HOST}:{PORT}"
+                    hist: list = []
+                    extra: dict = {}
+                    error = None
                     try:
                         if verify:
-                            res = run_closed_loop(
-                                instruction,
-                                lambda: _get_camera_service().grab_frame(),
-                                arm_url=f"http://{HOST}:{PORT}",
-                                vlm_url=f"{VLM_BASE_URL.rstrip('/')}/v1/chat/completions",
-                                dry_run=dry_run,
-                                regrasp=True,
+                            res = execute_closed_loop(
+                                instruction, compiled, frame_provider, H,
+                                arm_url=arm_url, vlm_url=VLM_CHAT_URL, dry_run=dry_run,
+                                regrasp=True, cancel=VISION_CANCEL,
                             )
-                            hist = res.get("history", [])
+                            hist = res["history"]
+                            extra = {k: res[k] for k in ("verifications", "aborted", "abort_reason")}
+                            if res["aborted"]:
+                                error = f"aborted: {res['abort_reason']}"
                         else:
-                            cam_frame = _get_camera_service().grab_frame()
-                            H, _src = load_homography(cam_frame.shape[1], cam_frame.shape[0])
-                            cam = {
-                                "frame_provider": lambda: _get_camera_service().grab_frame(),
-                                "vlm_url": f"{VLM_BASE_URL.rstrip('/')}/v1/chat/completions",
-                                "H": H,
-                            }
-                            hist = execute_plan(compiled, arm_url=f"http://{HOST}:{PORT}", dry_run=dry_run, cam=cam)
-                        with VISION_LOCK:
-                            VISION_STATE["last_history"] = hist
+                            cam = {"frame_provider": frame_provider, "vlm_url": VLM_CHAT_URL, "H": H}
+                            hist = execute_plan(compiled, arm_url=arm_url, dry_run=dry_run, cam=cam, cancel=VISION_CANCEL)
                     except Exception as exc:  # noqa: BLE001
-                        with VISION_LOCK:
-                            VISION_STATE["error"] = f"{type(exc).__name__}: {exc}"
+                        error = f"{type(exc).__name__}: {exc}"
                     finally:
                         with VISION_LOCK:
-                            VISION_STATE["running"] = False
+                            VISION_STATE.update({"running": False, "error": error, "last_history": hist})
+                    try:
+                        save_run_log(instruction, plan_frame, plan_vlm, compiled, hist, h_src,
+                                     extra={**extra, "dry_run": dry_run, "error": error})
+                    except OSError as exc:
+                        print(f"[vision] failed to save run log: {exc}", flush=True)
 
                 threading.Thread(target=_worker, daemon=True).start()
                 self._send_json({"ok": True, "dry_run": dry_run, "verify": verify})
                 return
             if self.path == "/api/vision/stop":
+                VISION_CANCEL.set()
                 stop_motion()
                 self._send_json({"ok": True})
                 return
@@ -3365,6 +3399,7 @@ class Handler(BaseHTTPRequestHandler):
                     # stale goal. Hold first, which stages the present pose.
                     self._send_json({"error": "torque off; press Hold"}, 409)
                     return
+                VISION_CANCEL.set()  # manual control overrides a running vision plan
                 move_state["stop"] = True
                 replay_state["stop"] = True
                 with robot_lock:
@@ -3384,15 +3419,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(get_state())
                 return
             if self.path == "/api/hold":
+                VISION_CANCEL.set()
                 hold_pose(robot)
                 torque_on = True
                 self._send_json(get_state())
                 return
             if self.path == "/api/relax":
+                VISION_CANCEL.set()
                 release_arm()
                 self._send_json(get_state())
                 return
             if self.path == "/api/stop":
+                VISION_CANCEL.set()
                 move_state["stop"] = True
                 replay_state["stop"] = True
                 self._send_json(get_state())

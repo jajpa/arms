@@ -31,20 +31,56 @@ DEFAULT_DIMS = {
     "z_floor_mm": -5.0,
     "min_reach_mm": 60.0,
     "max_reach_mm": 420.0,
+    # Heights of the LOWEST FINGERTIP (not the IK tip) above the table when
+    # grasping and when releasing at place (tip_z_for_fingertip).
     "grasp_z_mm": 2.0,
-    "drop_z_mm": 8.0,
+    "drop_z_mm": 5.0,
     "hover_z_mm": 80.0,
     "grasp_pitch_deg": -97.0,
     "gripper_open": 92.0,
     "gripper_close": 0.0,
     "gripper_max_span_mm": 50.0,
-    "grasp_open_margin_mm": 8.0,
-    "wrist_flex_offset_deg": 0.0,
+    # Gap left between the object and each jaw before closing (plan_grasp, pick).
+    "grasp_clearance_mm": 6.0,
+    # Every arm move's duration is multiplied by this (2 = half speed while testing).
+    "motion_duration_scale": 1.0,
+    # Body-joint load (%) that, held for a few reads during a move, means the arm is
+    # (free-air moves at 2x duration peak at 25%)
+    # pressing on something; the move is stopped (ArmPrimitives._wait_watching_load).
+    "contact_load_pct": 40.0,
+    # Gripper % -> URDF `gripper` joint: calibration spans 1532 raw ticks (134.6 deg)
+    # over 0-100 %, and the meshes' jaws touch at -11.5 deg.
+    "gripper_closed_deg": -11.5,
+    "gripper_deg_per_pct": 1.346,
+    # Jaw gap 20-30 mm above the fingertips vs gripper %, from the SO-101 meshes:
+    # gap ~= gripper_gap_at_zero_mm + gripper_gap_per_pct * pct (0-40 %). The moving
+    # jaw pivots ~75 mm above the tips, so the gap narrows with height.
+    "gripper_gap_at_zero_mm": 8.0,
+    "gripper_gap_per_pct": 1.25,
     "wrist_roll_deg": 0.0,
     "gripper_load_threshold_pct": 20.0,
     "gripper_loosen_step_pct": 0.1,
     "gripper_regrasp_reverse_pct": 1.0,
     "gripper_zero_load_pct": 1.0,
+    # Live gripper position at or below which a force-limited close counts as empty.
+    "gripper_empty_max_pct": 3.0,
+    # Place releases by opening this much beyond the holding position, slowly, instead
+    # of snapping fully open. Unvalidated: live places drifted 18-67 mm, and whether
+    # the release or a grasp/tracking offset causes that is not yet isolated.
+    "gripper_release_pct": 20.0,
+    # A place is verified when the object is seen within this distance of its target.
+    "place_tolerance_mm": 25.0,
+    # Verification pose reached from Home: Home's shoulder, forearm raised and the
+    # gripper pulled back over the base (tip ~(97, -21, 116) mm), clear of the mat
+    # and of the table so the overhead camera sees the scene without the arm or
+    # a held object. Gripper omitted: the jaws keep their state.
+    "observe_pose": {
+        "shoulder_pan": -0.31,
+        "shoulder_lift": -103.69,
+        "elbow_flex": 50.0,
+        "wrist_flex": 96.0,
+        "wrist_roll": 0.09,
+    },
 }
 
 # Exact transform chain from TheRobotStudio/SO-ARM100 Simulation/SO101/so101_new_calib.urdf
@@ -134,6 +170,17 @@ for _name, _xyz, _rpy in URDF_CHAIN:
     _t[:3, 3] = _xyz
     _STATIC_TFS.append((_name, _t))
 
+# Jaw geometry measured from the SO-101 meshes (same repo/URDF as URDF_CHAIN), in mm.
+# The IK tip (gripper_frame) is the fixed jaw's inner face, 6.3 mm ABOVE that jaw's
+# lowest point; the moving jaw's fingertip swings around the `gripper` joint and,
+# partly open, reaches lower still. Grasp heights are therefore set by the lowest
+# fingertip (fingertip_z), not by the tip.
+FIXED_FINGERTIP_LINK_MM = (-8.9, -0.2, -104.4)  # lowest point of wrist_roll_follower, gripper_link frame
+MOVING_FINGERTIP_JAW_MM = (-11.5, -82.0, 18.9)  # moving jaw fingertip, `gripper` joint frame
+_GRIPPER_JOINT_TF = np.eye(4)
+_GRIPPER_JOINT_TF[:3, :3] = _rpy_matrix(math.pi / 2.0, 0.0, 0.0)
+_GRIPPER_JOINT_TF[:3, 3] = [0.0202, 0.0188, -0.0234]
+
 
 def _fk_raw(
     joints_deg: dict[str, float],
@@ -196,51 +243,209 @@ def forward_kinematics(
     }
 
 
-def wrist_roll_for_jaw_direction(
+def _gripper_link_T(joints_deg: dict[str, float], signs: dict[str, int]) -> np.ndarray:
+    T = np.eye(4)
+    for name, static_tf in _STATIC_TFS:
+        if name is None:
+            break
+        q = math.radians(float(joints_deg.get(name, 0.0)) * signs.get(name, 1))
+        rz = np.eye(4)
+        rz[:2, :2] = [[math.cos(q), -math.sin(q)], [math.sin(q), math.cos(q)]]
+        T = T @ static_tf @ rz
+    return T
+
+
+def gripper_joint_deg(pct: float, dims: dict) -> float:
+    """URDF `gripper` joint angle for a gripper % (0 % = jaws touching)."""
+    return float(dims["gripper_closed_deg"]) + float(pct) * float(dims["gripper_deg_per_pct"])
+
+
+def lowest_fingertip_z(
     joints_deg: dict[str, float],
-    direction_xy: tuple[float, float],
+    gripper_pct: float,
+    signs: dict[str, int] | None = None,
+    dims: dict | None = None,
+) -> float:
+    """Height (mm, table frame) of the lower of the two fingertips."""
+    signs = signs or load_signs()
+    dims = dims or load_dims()
+    T = _gripper_link_T(joints_deg, signs)
+    q = math.radians(gripper_joint_deg(gripper_pct, dims))
+    rz = np.eye(4)
+    rz[:2, :2] = [[math.cos(q), -math.sin(q)], [math.sin(q), math.cos(q)]]
+    fixed = T @ np.array([*FIXED_FINGERTIP_LINK_MM, 1000.0]) / 1000.0
+    moving = T @ _GRIPPER_JOINT_TF @ rz @ np.array([*MOVING_FINGERTIP_JAW_MM, 1000.0]) / 1000.0
+    oz = float(dims.get("base_offset_mm", [0.0, 0.0, 0.0])[2])
+    return min(float(fixed[2]), float(moving[2])) * 1000.0 + oz
+
+
+def tip_z_for_fingertip(
+    x: float,
+    y: float,
+    fingertip_z: float,
+    pitch_deg: float,
+    roll_deg: float,
+    gripper_pct: float,
     limits: dict[str, tuple[float, float]] | None = None,
     signs: dict[str, int] | None = None,
     dims: dict | None = None,
 ) -> float:
-    """Return the wrist_roll (deg) that aligns the gripper jaw axis with `direction_xy`.
+    """IK tip height that keeps both fingertips at least `fingertip_z` above the table
+    while the jaws close from `gripper_pct` to shut (the moving tip dips as it closes)."""
+    signs = signs or load_signs()
+    dims = dims or load_dims()
+    limits = limits or load_limits()
+    sweep = np.linspace(float(dims["gripper_close"]), float(gripper_pct), 8)
+    z = float(fingertip_z) + 6.3
+    for _ in range(4):
+        sol = inverse_kinematics(x, y, z, pitch_deg=pitch_deg, roll_deg=roll_deg,
+                                 limits=limits, signs=signs, dims=dims)
+        low = min(lowest_fingertip_z(sol["targets"], float(p), signs, dims) for p in sweep)
+        err = float(fingertip_z) - low
+        if abs(err) < 0.2:
+            break
+        z += err
+    return round(z, 2)
 
-    The SO-101 parallel gripper closes along its local +Y axis (the tip-frame Y
-    column). At wrist_roll=0 the jaw axis is Y0; wrist_roll rotates it about the
-    approach axis, so Y(r) = cos(r)*Y0 + sin(r)*X0. Forcing the in-plane cross
-    product against `direction_xy` to zero gives the exact roll up to the 180°
-    jaw symmetry:
 
-        r = atan2(-(Y0p x d), X0p x d)
+def jaw_closing_angle_deg(
+    joints_deg: dict[str, float],
+    signs: dict[str, int] | None = None,
+    dims: dict | None = None,
+) -> float:
+    """Table-plane angle (deg, atan2(y, x)) from the fixed jaw toward the moving jaw.
 
-    The result is wrapped into the wrist_roll limits; the +180° partner is an
-    equivalent grasp (the jaws close along the same line), so either is valid.
+    The IK "tip" is the URDF gripper_frame: the inner face of the FIXED jaw at the
+    fingertip, not the middle of the jaw gap. In the SO-101 meshes the moving jaw
+    swings in gripper_link's X-Z plane, so the jaws close along gripper_link +X,
+    which is the tip frame's -X (gripper_frame_joint is rotated pi about Y).
+    """
+    signs = signs or load_signs()
+    dims = dims or load_dims()
+    rot = _fk_raw(joints_deg, signs, dims)[3]
+    return math.degrees(math.atan2(-rot[1, 0], -rot[0, 0]))
+
+
+def gripper_pct_for_gap(gap_mm: float, dims: dict | None = None) -> float:
+    """Gripper % that opens the jaws to `gap_mm` (see gripper_gap_* in DEFAULT_DIMS)."""
+    dims = dims or load_dims()
+    pct = (float(gap_mm) - float(dims["gripper_gap_at_zero_mm"])) / float(dims["gripper_gap_per_pct"])
+    return round(min(float(dims["gripper_open"]), max(float(dims["gripper_close"]), pct)), 1)
+
+
+def plan_grasp(
+    cx: float,
+    cy: float,
+    z: float,
+    pitch_deg: float,
+    width_mm: float,
+    closing_axis_deg: float | None = None,
+    clearance_mm: float = 6.0,
+    limits: dict[str, tuple[float, float]] | None = None,
+    signs: dict[str, int] | None = None,
+    dims: dict | None = None,
+) -> dict:
+    """Centre the jaw gap, not the fixed jaw, on an object centred at (cx, cy).
+
+    The fixed jaw's inner face (the IK tip) goes `width_mm / 2 + clearance_mm` from
+    the centre on the side opposite the moving jaw. Opened to `width_mm + 2 *
+    clearance_mm` (gripper_pct_for_gap), the jaws straddle the object with equal
+    clearance on both sides, so the gap's middle is the object's middle.
+    With `closing_axis_deg` (table frame, mod 180) the wrist rolls so the jaws close
+    along that line; of the two equivalent rolls the one nearer 0 that IK accepts
+    wins. Without it the roll stays at `dims["wrist_roll_deg"]`.
+
+    Returns {"tip_xy", "roll_deg", "closing_deg", "offset_mm"}; raises IKError.
     """
     signs = signs or load_signs()
     dims = dims or load_dims()
     limits = limits or load_limits()
-
-    joints = dict(joints_deg)
-    joints["wrist_roll"] = 0.0
-    _, _, _, rot = _fk_raw(joints, signs, dims)
-    x0 = rot[:, 0]
-    y0 = rot[:, 1]
-
-    dx = float(direction_xy[0])
-    dy = float(direction_xy[1])
-    y_cross = y0[0] * dy - y0[1] * dx
-    x_cross = x0[0] * dy - x0[1] * dx
-    if abs(x_cross) < 1e-9 and abs(y_cross) < 1e-9:
-        return 0.0  # degenerate direction; keep roll 0
-
-    roll = math.degrees(math.atan2(-y_cross, x_cross))
-    roll = (roll + 180.0) % 360.0 - 180.0
-
+    offset = float(width_mm) / 2.0 + float(clearance_mm)
     lo, hi = limits["wrist_roll"]
-    for candidate in (roll, roll + 180.0, roll - 180.0):
-        if lo - 1e-6 <= candidate <= hi + 1e-6:
-            return round(candidate, 2)
-    return round(max(lo, min(hi, roll)), 2)
+    base_roll = float(dims.get("wrist_roll_deg", 0.0))
+
+    def solve(roll: float, want: float | None):
+        tip = (float(cx), float(cy))
+        for _ in range(6):
+            sol = inverse_kinematics(tip[0], tip[1], z, pitch_deg=pitch_deg, roll_deg=roll,
+                                     limits=limits, signs=signs, dims=dims)
+            ang = jaw_closing_angle_deg(sol["targets"], signs, dims)
+            if want is not None:
+                err = (want - ang + 180.0) % 360.0 - 180.0
+                if abs(err) > 0.5:
+                    roll = roll + err
+                    if not lo <= roll <= hi:
+                        raise IKError(f"wrist_roll {roll:.1f} deg outside limits [{lo}, {hi}]")
+            a = math.radians(ang)
+            new_tip = (cx - offset * math.cos(a), cy - offset * math.sin(a))
+            if want is None or abs(err) <= 0.5:
+                if math.hypot(new_tip[0] - tip[0], new_tip[1] - tip[1]) < 0.3:
+                    return {"tip_xy": [round(tip[0], 2), round(tip[1], 2)], "roll_deg": round(roll, 2),
+                            "closing_deg": round(ang, 2), "offset_mm": round(offset, 2)}
+            tip = new_tip
+        raise IKError("grasp plan did not converge")
+
+    if closing_axis_deg is None:
+        return solve(base_roll, None)
+
+    errors: list[str] = []
+    candidates = []
+    for want in (closing_axis_deg % 180.0, closing_axis_deg % 180.0 - 180.0):
+        # Seed the roll from the roll-0 closing direction at the centre.
+        seed = inverse_kinematics(cx, cy, z, pitch_deg=pitch_deg, roll_deg=0.0,
+                                  limits=limits, signs=signs, dims=dims)
+        ang0 = jaw_closing_angle_deg(seed["targets"], signs, dims)
+        roll0 = (want - ang0 + 180.0) % 360.0 - 180.0
+        try:
+            candidates.append(solve(roll0, want))
+        except IKError as exc:
+            errors.append(str(exc))
+    if not candidates:
+        raise IKError("; ".join(errors))
+    return min(candidates, key=lambda c: abs(c["roll_deg"]))
+
+
+def _refine_position(
+    q: np.ndarray,
+    target_xyz: np.ndarray,
+    roll_deg: float,
+    lo_vec: np.ndarray,
+    hi_vec: np.ndarray,
+    signs: dict[str, int],
+    dims: dict,
+    iters: int = 30,
+) -> np.ndarray:
+    """Drive the tip exactly onto target_xyz, letting pitch drift.
+
+    When a joint saturates (typically wrist_flex at its limit for steep pitches),
+    the weighted (position, pitch) solve settles on a compromise that leaves the
+    tip up to ~1 mm off target. Position matters more than a fraction of a degree
+    of pitch, so finish with a position-only DLS step over the joints that are
+    not pinned at a limit.
+    """
+    eps = 1e-2
+    for _ in range(iters):
+        jd = {POS_JOINTS[i]: float(q[i]) for i in range(4)}
+        jd["wrist_roll"] = roll_deg
+        tip = _fk_raw(jd, signs, dims)[0]
+        err = target_xyz - tip
+        if float(np.linalg.norm(err)) < 0.02:
+            break
+        free = (q > lo_vec + 1e-6) & (q < hi_vec - 1e-6)
+        if not free.any():
+            break
+        J = np.zeros((3, 4), dtype=np.float64)
+        for k in np.flatnonzero(free):
+            qp = q.copy()
+            qp[k] += eps
+            jp = {POS_JOINTS[i]: float(qp[i]) for i in range(4)}
+            jp["wrist_roll"] = roll_deg
+            J[:, k] = (_fk_raw(jp, signs, dims)[0] - tip) / eps
+        Jf = J[:, free]
+        dq = np.zeros(4, dtype=np.float64)
+        dq[free] = Jf.T @ np.linalg.solve(Jf @ Jf.T + 1e-3 * np.eye(3), err)
+        q = np.clip(q + np.clip(dq, -5.0, 5.0), lo_vec, hi_vec)
+    return q
 
 
 def _dls_solve_for_pitch(
@@ -306,6 +511,7 @@ def _dls_solve_for_pitch(
             dq = np.clip(dq, -15.0, 15.0)
             q = np.clip(q + dq, lo_vec, hi_vec)
 
+        q = _refine_position(q, target_xyz, roll_deg, lo_vec, hi_vec, signs, dims)
         jdict = {POS_JOINTS[i]: round(float(q[i]), 2) for i in range(4)}
         jdict["wrist_roll"] = round(float(roll_deg), 2)
         tip, pitch, jxyz, _ = _fk_raw(jdict, signs, dims)

@@ -9,7 +9,9 @@ import json
 import math
 import os
 import sys
+import tempfile
 import threading
+import time
 from pathlib import Path
 
 import cv2
@@ -202,6 +204,22 @@ def make_synthetic_aruco_frame(
     return img
 
 
+def marker_center_px(quad: np.ndarray) -> np.ndarray:
+    """Image position of a square marker's center: the intersection of its diagonals.
+
+    Perspective maps the physical center to the diagonals' intersection, not to the
+    mean of the four corners, which drifts toward the nearer edge on a tilted view.
+    """
+    p0, p1, p2, p3 = (np.asarray(p, dtype=np.float64) for p in quad)
+    d1, d2 = p2 - p0, p3 - p1
+    denom = d1[0] * d2[1] - d1[1] * d2[0]
+    if abs(denom) < 1e-9:
+        return np.mean(np.asarray(quad, dtype=np.float64), axis=0)
+    w = p1 - p0
+    t = (w[0] * d2[1] - w[1] * d2[0]) / denom
+    return p0 + t * d1
+
+
 def detect_aruco_homography(
     frame: np.ndarray,
     world_corners_mm: dict | None = None,
@@ -217,7 +235,7 @@ def detect_aruco_homography(
     if ids is not None:
         for i, mid in enumerate(ids.flatten()):
             if int(mid) in (0, 1, 2, 3):
-                found[int(mid)] = np.mean(corners[i][0], axis=0)
+                found[int(mid)] = marker_center_px(corners[i][0])
 
     missing = [mid for mid in (0, 1, 2, 3) if mid not in found]
     if missing:
@@ -247,11 +265,16 @@ def detect_aruco_homography(
 
 
 def save_camera_config(data: dict, path: Path = CAMERA_CFG_PATH) -> Path:
-    """Persist camera calibration JSON atomically."""
+    """Persist camera calibration JSON atomically (unique temp file, then rename)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -309,8 +332,18 @@ def draw_metric_grid(frame: np.ndarray, H: np.ndarray, step_mm: float = 20.0) ->
     return vis
 
 
+class CameraOffline(RuntimeError):
+    """No live camera frame is available (only the synthetic fallback)."""
+
+
 class CameraService:
-    """Thread-safe overhead camera service with automatic synthetic fallback."""
+    """Thread-safe overhead camera service with automatic synthetic fallback.
+
+    The synthetic frame is for UI previews and dry-runs only: anything that moves
+    the arm or persists a calibration must call grab_frame(require_live=True).
+    """
+
+    REPROBE_S = 5.0  # minimum interval between /dev/video* probes while offline
 
     def __init__(self, device: int | str | None = None, width: int = 1280, height: int = 720):
         env_dev = os.environ.get("CAMERA_DEVICE")
@@ -323,6 +356,8 @@ class CameraService:
         self._cap = None
         self._lock = threading.Lock()
         self.mode = "synthetic"
+        self._next_probe = 0.0
+        self._synthetic: np.ndarray | None = None
         self._try_open()
 
     def _candidate_devices(self) -> list[int | str]:
@@ -338,6 +373,8 @@ class CameraService:
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
                 cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+                # Keep at most one queued frame so reads reflect the current scene.
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 ok, frame = cap.read()
                 if ok and frame is not None:
                     self._cap = cap
@@ -348,32 +385,45 @@ class CameraService:
                 cap.release()
         self._cap = None
         self.mode = "synthetic"
+        self._next_probe = time.monotonic() + self.REPROBE_S
 
     def status(self) -> dict:
         cfg = load_camera_config()
+        with self._lock:
+            mode, device = self.mode, self.device
         return {
-            "mode": self.mode,
-            "device": self.device,
+            "mode": mode,
+            "device": device,
             "calibrated": bool(cfg and cfg.get("homography")),
             "reproj_error_mm": cfg.get("reproj_error_mm") if cfg else None,
         }
 
-    def grab_frame(self) -> np.ndarray:
+    def grab_frame(self, require_live: bool = False) -> np.ndarray:
+        """Return the current camera frame, or the synthetic fallback when offline.
+
+        With `require_live=True`, raise CameraOffline instead of falling back.
+        """
         with self._lock:
-            if self._cap is None or not self._cap.isOpened():
+            if (self._cap is None or not self._cap.isOpened()) and time.monotonic() >= self._next_probe:
                 self._try_open()
             if self._cap is not None and self._cap.isOpened():
+                self._cap.grab()  # drop the frame queued since the last read
                 ok, frame = self._cap.read()
                 if ok and frame is not None:
                     self.mode = "live"
                     return frame
                 self._cap.release()
                 self._cap = None
+                self._next_probe = 0.0
             self.mode = "synthetic"
-        return make_synthetic_aruco_frame(self.width, self.height)
+            if require_live:
+                raise CameraOffline(f"camera {self.device!r} is offline; refusing to use a synthetic frame")
+            if self._synthetic is None:
+                self._synthetic = make_synthetic_aruco_frame(self.width, self.height)
+            return self._synthetic.copy()
 
     def calibrate(self, world_corners_mm: dict | None = None, persist: bool = True) -> dict:
-        frame = self.grab_frame()
+        frame = self.grab_frame(require_live=persist)
         res = detect_aruco_homography(frame, world_corners_mm=world_corners_mm)
         res["mode"] = self.mode
         if persist:

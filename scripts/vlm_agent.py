@@ -10,6 +10,7 @@ import json
 import math
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -21,12 +22,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arm_config import ROOT, load_config, load_replays  # noqa: E402
 from kinematics import (  # noqa: E402
     IKError,
-    forward_kinematics,
     inverse_kinematics,
     load_dims,
     load_limits,
     load_signs,
-    wrist_roll_for_jaw_direction,
 )
 from primitives import ArmPrimitives  # noqa: E402
 from test_vlm import make_synthetic_desk, strip_code_fences  # noqa: E402
@@ -235,10 +234,10 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray) -> dict:
                 cstep["px"] = [round(u, 1), round(v, 1)]
                 cstep["xy_mm"] = [x_mm, y_mm]
 
-                pitch_deg = float(dims.get("grasp_pitch_deg", -102.0))
-                z_hover = float(dims.get("hover_z_mm", 80.0))
-                z_grasp = float(dims.get("grasp_z_mm", 2.0))
-                z_drop = float(dims.get("drop_z_mm", 8.0))
+                pitch_deg = float(dims["grasp_pitch_deg"])
+                z_hover = float(dims["hover_z_mm"])
+                z_grasp = float(dims["grasp_z_mm"])
+                z_drop = float(dims["drop_z_mm"])
 
                 if tool == "hover":
                     z = float(step.get("z", z_hover))
@@ -276,8 +275,8 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray) -> dict:
     }
 
 
-def render_overlay(img: np.ndarray, compiled: dict, out_path: Path) -> None:
-    """Draw target boxes, step crosshairs, pick->place arrows, and plan banner."""
+def draw_overlay(img: np.ndarray, compiled: dict) -> np.ndarray:
+    """Return a copy of img with target boxes, step crosshairs, pick->place arrows, and plan banner."""
     vis = img.copy()
     h, w = vis.shape[:2]
 
@@ -310,9 +309,7 @@ def render_overlay(img: np.ndarray, compiled: dict, out_path: Path) -> None:
     banner = compiled.get("summary") or ("CLARIFY NEEDED" if compiled.get("has_clarify") else "Plan")
     cv2.rectangle(vis, (0, 0), (w, 32), (25, 25, 28), -1)
     cv2.putText(vis, banner[:100], (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (240, 240, 240), 2)
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_path), vis)
+    return vis
 
 
 def save_run_log(
@@ -322,15 +319,16 @@ def save_run_log(
     compiled: dict,
     history: list[dict],
     homography_source: str,
+    extra: dict | None = None,
 ) -> Path:
-    """Save frame, overlay, and JSON plan/history under .vlm_logs/."""
+    """Save frame, overlay, and JSON plan/history (plus optional `extra` fields) under .vlm_logs/."""
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     slug = re.sub(r"[^a-z0-9]+", "_", instruction.lower()).strip("_")[:32] or "cmd"
     run_dir = LOGS_DIR / f"run_{stamp}_{slug}"
     run_dir.mkdir(parents=True, exist_ok=True)
 
     cv2.imwrite(str(run_dir / "frame.jpg"), img)
-    render_overlay(img, compiled, run_dir / "overlay.jpg")
+    cv2.imwrite(str(run_dir / "overlay.jpg"), draw_overlay(img, compiled))
     record = {
         "instruction": instruction,
         "homography_source": homography_source,
@@ -340,9 +338,16 @@ def save_run_log(
         "raw": vlm_res["raw"],
         "compiled": compiled,
         "history": history,
+        **(extra or {}),
     }
     (run_dir / "plan.json").write_text(json.dumps(record, indent=2) + "\n")
     return run_dir
+
+
+def _run_monitored(arm: ArmPrimitives, step: dict, cam: dict | None) -> None:
+    start = len(arm.history)
+    _run_single_step(arm, step, cam=cam)
+    monitor_step(arm, step, arm.history[start:])
 
 
 def execute_plan(
@@ -350,11 +355,13 @@ def execute_plan(
     arm_url: str = "http://127.0.0.1:8765",
     dry_run: bool = True,
     cam: dict | None = None,
+    cancel: threading.Event | None = None,
 ) -> list[dict]:
     """Execute a compiled plan through ArmPrimitives (refuses clarify or invalid plans).
 
     `cam` enables edge-grasp pick steps: {"frame_provider": callable, "vlm_url": str,
     "H": 3x3 homography}. Without it, pick falls back to the center-point primitive.
+    `cancel` aborts the sequence (MotionAborted) before its next move once set.
     """
     if compiled.get("has_clarify"):
         for step in compiled.get("steps") or []:
@@ -364,34 +371,49 @@ def execute_plan(
     if not compiled.get("valid"):
         raise RuntimeError("refusing to execute invalid compiled plan")
 
-    arm = ArmPrimitives(url=arm_url, dry_run=dry_run)
+    arm = ArmPrimitives(url=arm_url, dry_run=dry_run, cancel=cancel)
     for step in compiled["steps"]:
-        start = len(arm.history)
-        _run_single_step(arm, step, cam=cam)
-        monitor_step(arm, step, arm.history[start:])
+        _run_monitored(arm, step, cam)
+    # Always end at Home; the jaws stay as they are so a held object is not crushed.
+    if not compiled["steps"] or compiled["steps"][-1]["tool"] != "home":
+        arm.home(keep_gripper=True)
     return arm.history
 
 
 def verify_step(
     img_after: np.ndarray,
     step: dict,
-    instruction: str,
     vlm_url: str = "http://127.0.0.1:8080/v1/chat/completions",
     timeout: int = 120,
+    object_label: str | None = None,
+    H: np.ndarray | None = None,
+    place_tolerance_mm: float = 25.0,
 ) -> dict:
-    """Stateless post-action VLM verification returning done | retry | abort."""
+    """Stateless post-action VLM verification (frame taken at the observe pose) returning done | retry.
+
+    `object_label` names the object being moved; a place step's own label usually
+    describes the destination instead. A pick is done when the object is no longer
+    on the table. A place is done when the VLM sees the object within
+    `place_tolerance_mm` of the step's commanded `xy_mm` (mapped through `H`); the
+    VLM only locates the object, it does not judge the destination. `adjusted_point`
+    is where the object was seen on the table when the step must be retried.
+    """
+    tool = str(step.get("tool") or "")
+    if tool == "place" and (H is None or not step.get("xy_mm")):
+        raise ValueError("place verification needs the homography and the step's xy_mm target")
     resized = _resize_for_vlm(img_after)
     ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
     if not ok:
         raise RuntimeError("failed to JPEG-encode verification frame")
     b64 = base64.b64encode(buf.tobytes()).decode("ascii")
 
-    tool = str(step.get("tool") or "")
-    label = str(step.get("label") or "target object")
+    label = str(object_label or step.get("label") or "target object")
     if tool == "pick":
         prompt = (
-            "Look at this overhead tabletop image.\n"
-            f"Question: Is '{label}' currently visible lying on the table?\n"
+            "Look at this overhead tabletop image (the robot arm has moved clear of the table).\n"
+            f"Question: Is '{label}' still lying on the table surface?\n"
+            "Ignore the robot arm and anything it is holding in the air; only report the object "
+            "if it is resting on the table.\n"
             "Return ONLY valid JSON:\n"
             '{"object_present": true | false, "reason": "<short observation>", '
             '"point": [x, y] | null}\n'
@@ -400,12 +422,12 @@ def verify_step(
         )
     else:
         prompt = (
-            "You are verifying a robot PLACE step from an overhead tabletop image.\n"
-            f"Overall instruction: {instruction}\n"
-            f"Question: Is '{label}' resting at the intended destination on the table?\n"
+            "Look at this overhead tabletop image (the robot arm has moved clear of the table).\n"
+            f"Question: Where is '{label}' lying on the table?\n"
             "Return ONLY valid JSON:\n"
-            '{"object_present": true | false, "reason": "<short observation>", '
-            '"point": [x, y] | null}'
+            '{"point": [x, y] | null, "reason": "<short observation>"}\n'
+            f"where \"point\" is the 0-1000 normalized [x, y] center of '{label}', or null if it "
+            "is not on the table."
         )
 
     payload = {
@@ -431,20 +453,28 @@ def verify_step(
     raw = data["choices"][0]["message"]["content"]
     parsed = json.loads(strip_code_fences(raw))
 
-    present = bool(parsed.get("object_present"))
+    point = parsed.get("point")
+    if not (isinstance(point, list) and len(point) == 2):
+        point = None
+    reason = str(parsed.get("reason") or "")
+    error_mm = None
     if tool == "pick":
-        status = "retry" if present else "done"
+        status = "retry" if parsed.get("object_present") else "done"
+    elif point is None:
+        status = "retry"
     else:
-        status = "done" if present else "retry"
-
-    adj = parsed.get("point") if status == "retry" else None
-    if not (isinstance(adj, list) and len(adj) == 2):
-        adj = None
+        h, w = img_after.shape[:2]
+        seen = pixel_to_table_mm(H, *_norm_to_px(point, w, h))
+        tx, ty = step["xy_mm"]
+        error_mm = round(math.hypot(seen[0] - tx, seen[1] - ty), 1)
+        status = "done" if error_mm <= place_tolerance_mm else "retry"
+        reason = f"seen at ({seen[0]:.0f}, {seen[1]:.0f}) mm, {error_mm} mm from target; {reason}"
 
     return {
         "status": status,
-        "reason": str(parsed.get("reason") or ""),
-        "adjusted_point": adj,
+        "reason": reason,
+        "adjusted_point": point if status == "retry" else None,
+        "error_mm": error_mm,
         "elapsed_s": round(elapsed, 3),
         "raw": raw,
     }
@@ -469,7 +499,7 @@ def _run_single_step(arm: ArmPrimitives, step: dict, cam: dict | None = None) ->
     elif tool == "close_gripper":
         arm.close_gripper()
     elif tool == "home":
-        arm.home()
+        arm.home(keep_gripper=True)
     elif tool == "run_replay":
         arm.run_replay(step["name"])
 
@@ -518,6 +548,56 @@ def bbox_to_table_mm(bbox_2d: list, img_shape: tuple[int, ...], H: np.ndarray) -
     """Convert a normalized [x1, y1, x2, y2] bbox to table-mm grasp geometry."""
     x1, y1, x2, y2 = [float(v) for v in bbox_2d]
     return points_to_table_mm([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], img_shape, H)
+
+
+def measure_footprint(frame: np.ndarray, bbox_norm: list, H: np.ndarray) -> dict | None:
+    """Measure an object's table footprint by segmenting it from the white mat.
+
+    The VLM box only says roughly where the object is; its quad is unreliable for
+    size and rotation, and an axis-aligned box of a 45-degree object is square.
+    Inside the padded box, pixels that are dark or saturated (not white paper) form
+    the object; its largest blob is mapped through the homography and fitted with a
+    minimum-area rectangle in table mm. Returns geometry like `points_to_table_mm`
+    (source "segment"), or None when no clean blob is found.
+    """
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = [float(v) for v in bbox_norm]
+    px1, py1 = int(x1 / 1000.0 * w), int(y1 / 1000.0 * h)
+    px2, py2 = int(x2 / 1000.0 * w), int(y2 / 1000.0 * h)
+    pad = max(20, (px2 - px1) // 4, (py2 - py1) // 4)
+    ox, oy = max(0, px1 - pad), max(0, py1 - pad)
+    crop = frame[oy:min(h, py2 + pad), ox:min(w, px2 + pad)]
+    if crop.size == 0:
+        return None
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    mask = ((hsv[..., 2] < 110) | (hsv[..., 1] > 70)).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return None
+    blob = max(contours, key=cv2.contourArea)
+    bx, by, bw, bh = cv2.boundingRect(blob)
+    ch, cw = mask.shape
+    if bx <= 1 or by <= 1 or bx + bw >= cw - 1 or by + bh >= ch - 1:
+        return None  # blob runs off the crop: the mat edge, a marker or the arm, not the object
+    pts_px = blob.reshape(-1, 2).astype(np.float64) + np.array([ox, oy], dtype=np.float64)
+    ph = np.column_stack([pts_px, np.ones(len(pts_px))]) @ H.T
+    pts_mm = (ph[:, :2] / ph[:, 2:3]).astype(np.float32)
+    (cx, cy), (rw, rh), ang = cv2.minAreaRect(pts_mm)
+    length, span = (rw, rh) if rw >= rh else (rh, rw)
+    long_deg = ang if rw >= rh else ang + 90.0
+    long_deg = round(long_deg % 180.0, 2)
+    corners = cv2.boxPoints(((cx, cy), (rw, rh), ang)).tolist()
+    return {
+        "corners_mm": [[round(float(a), 2), round(float(b), 2)] for a, b in corners],
+        "center_mm": [round(float(cx), 2), round(float(cy), 2)],
+        "length_mm": round(float(length), 2),
+        "span_mm": round(float(span), 2),
+        "long_axis_deg": long_deg,
+        "short_axis_deg": round((long_deg + 90.0) % 180.0, 2),
+        "source": "segment",
+    }
 
 
 def detect_long_axis_deg(frame: np.ndarray, bbox_norm: list, H: np.ndarray):
@@ -628,6 +708,7 @@ def localize_object(
 
 MAX_PLAUSIBLE_SPAN_MM = 80.0  # a grippable object is narrower than this across its grasp axis
 MAX_RECENTER_MM = 25.0  # a re-localized center must stay near the plan/hover center
+ELONGATED_RATIO = 1.3  # length/span above which the jaws close across the short axis
 
 
 def _localize_geometry(frame: np.ndarray, label: str, vlm_url: str, H: np.ndarray):
@@ -638,11 +719,18 @@ def _localize_geometry(frame: np.ndarray, label: str, vlm_url: str, H: np.ndarra
     loc = localize_object(frame, label, vlm_url=vlm_url)
     quad = loc.get("quad")
     bbox = loc.get("bbox_2d")
-    outline = quad if (isinstance(quad, list) and len(quad) >= 3) else (bbox if (isinstance(bbox, list) and len(bbox) == 4) else None)
-    if outline is None:
+    if isinstance(bbox, list) and len(bbox) == 4:
+        geom = measure_footprint(frame, bbox, H)
+        if geom is not None:
+            return loc, geom
+    if isinstance(quad, list) and len(quad) >= 3 and all(isinstance(p, list) and len(p) == 2 for p in quad):
+        geom = points_to_table_mm(quad, frame.shape, H)
+        geom["source"] = "quad"
+    elif isinstance(bbox, list) and len(bbox) == 4:
+        geom = bbox_to_table_mm(bbox, frame.shape, H)
+        geom["source"] = "bbox"
+    else:
         return loc, None
-    geom = points_to_table_mm(outline, frame.shape, H)
-    geom["source"] = "quad" if (isinstance(quad, list) and len(quad) >= 3) else "bbox"
     return loc, geom
 
 
@@ -664,66 +752,64 @@ def run_regrasp(
     frame_provider,
     vlm_url: str,
     H: np.ndarray,
-    on_step=None,
 ) -> dict:
-    """Edge-grasp a pick step: hover open -> re-observe -> descend with a sized
-    wrist roll and open jaws -> close -> lift.
-
-    The gripper jaws close across the object's narrow axis (its "depth"), rotating
-    the wrist so they pinch the two easiest-to-grip edges rather than the center.
+    """Re-localized pick: hover open -> re-observe -> descend with the jaw gap around
+    the object (see `plan_grasp`) -> force-limited close -> lift.
 
     Localization runs twice: once from the clear view before the gripper occludes
-    the object, and again while hovering (the requested hover-time detection). The
-    hover view is validated and, if implausible (occluded), the clear-view result
-    is used instead; only if neither works does it fall back to the plan center
-    with roll 0.
+    the object, and again while hovering. The hover view is validated and, if
+    implausible (occluded), the clear-view result is used instead; only if neither
+    works does it fall back to the plan center. The object's span is checked against
+    `gripper_max_span_mm`; its long axis (Hough lines, else the VLM outline) sets the
+    wrist roll so the jaws close across an elongated object.
     """
-    cfg = arm.cfg
-    limits = load_limits(cfg)
-    signs = load_signs(cfg)
-    dims = load_dims(cfg)
+    dims = arm.dims
 
-    z_hover = float(dims.get("hover_z_mm", 80.0))
-    z_grasp = float(dims.get("grasp_z_mm", 2.0))
-    pitch = float(dims.get("grasp_pitch_deg", -102.0))
-    open_val = float(dims.get("gripper_open", 92.0))
-    close_val = float(dims.get("gripper_close", 0.0))
-    max_span_mm = float(dims.get("gripper_max_span_mm", 50.0))
+    z_hover = float(dims["hover_z_mm"])
+    z_grasp = float(dims["grasp_z_mm"])
+    pitch = float(dims["grasp_pitch_deg"])
+    open_val = float(dims["gripper_open"])
+    close_val = float(dims["gripper_close"])
+    max_span_mm = float(dims["gripper_max_span_mm"])
 
     label = str(step.get("label") or "target object")
     x, y = step["xy_mm"]
     arm._record("regrasp", label=label, plan_xy_mm=[x, y])
 
-    # 0. Clear-view localization before the gripper occludes the object.
+    # 0. Clear-view localization: the arm may still be above the table from the
+    #    previous step (e.g. a hover over this very object), so take the frame
+    #    from the observe pose and come back through Home.
+    arm.observe()
     pre_frame = frame_provider()
+    arm.home(keep_gripper=True)
     pre_loc, pre_geom = _localize_geometry(pre_frame, label, vlm_url, H)
     if pre_geom is not None and not _plausible(pre_geom, x, y):
         pre_geom = None
+    arm._record("localize_clear_view", bbox=pre_loc.get("bbox_2d"), usable=pre_geom is not None,
+                center_mm=pre_geom["center_mm"] if pre_geom is not None else None)
 
     hover_x, hover_y = pre_geom["center_mm"] if pre_geom is not None else [x, y]
 
     # 1. Open the jaws and hover above the (best-known) center.
     arm.hover(hover_x, hover_y, z=z_hover, pitch_deg=pitch, roll_deg=0.0, gripper=open_val, duration=1.5)
-    if on_step:
-        on_step("hover")
 
-    # 2. Re-perceive the object while hovering (the requested hover-time detection).
-    loc, geom = _localize_geometry(frame_provider(), label, vlm_url, H)
-    if geom is not None and not _plausible(geom, hover_x, hover_y):
-        geom = None
-        arm._record("regrasp_occluded", bbox=loc.get("bbox_2d"), reason="hover localization implausible; using clear-view")
+    # 2. A clear-view segmentation fixes width, axis and centre; the hover view has
+    #    the gripper over the object, so it is only consulted without one.
+    if pre_geom is not None and pre_geom.get("source") == "segment":
+        loc, geom = pre_loc, pre_geom
+    else:
+        loc, geom = _localize_geometry(frame_provider(), label, vlm_url, H)
+        if geom is not None and not _plausible(geom, hover_x, hover_y):
+            geom = None
+            arm._record("regrasp_occluded", bbox=loc.get("bbox_2d"), reason="hover localization implausible; using clear-view")
 
     if geom is None and pre_geom is not None:
         geom = pre_geom
     if geom is None:
         arm._record("regrasp_fallback", reason=loc.get("reason") or "no usable localization")
-        sol = inverse_kinematics(x, y, z_grasp, pitch_deg=pitch, limits=limits, signs=signs, dims=dims)
-        arm.move_ee(x, y, z_grasp, pitch_deg=pitch, roll_deg=0.0, duration=1.0)
-        arm.close_gripper_force_limited(close_val=close_val)
-        if not arm.dry_run:
-            time.sleep(0.25)
-        arm.hover(x, y, z=z_hover, pitch_deg=pitch, roll_deg=0.0, duration=1.0)
-        return {"fallback": True, "reason": loc.get("reason"), "center_mm": [x, y], "roll_deg": 0.0}
+        res = arm.pick(x, y, z_grasp=z_grasp, z_hover=z_hover, pitch_deg=pitch, close_val=close_val)
+        return {"fallback": True, "reason": loc.get("reason"), "center_mm": [x, y],
+                "roll_deg": res["grasp_plan"]["roll_deg"]}
 
     # 2b. Measure the orientation deterministically from the clear-view edges: the
     # VLM quad is unreliable for rotation, so Hough lines win when they are present.
@@ -732,7 +818,7 @@ def run_regrasp(
     ori_deg, n_lines = (None, 0)
     if bbox_for_ori is not None:
         ori_deg, n_lines = detect_long_axis_deg(pre_frame, bbox_for_ori, H)
-    if ori_deg is not None and n_lines >= 3:
+    if geom.get("source") != "segment" and ori_deg is not None and n_lines >= 3:
         geom["long_axis_deg"] = ori_deg
         geom["short_axis_deg"] = round((ori_deg + 90.0) % 180.0, 2)
         geom["source"] = f"{geom.get('source')}+hough({n_lines} lines)"
@@ -747,52 +833,27 @@ def run_regrasp(
         long_axis_deg=geom["long_axis_deg"],
     )
 
-    # 3. Replan the grasp from the measured boundaries. The wrist is NOT rotated
-    #    for the grasp (wrist_roll_deg=0 is the reliable pick-up orientation).
+    # 3. Replan the grasp from the measured boundaries. The IK tip is the fixed
+    #    jaw's inner face, so the tip goes beside the object, not on its centre.
+    #    An elongated object is gripped across its short axis (wrist rolled to
+    #    it); a roundish one keeps the configured roll and is treated as wide as
+    #    its longest side.
     cx, cy = geom["center_mm"]
-    roll = float(dims.get("wrist_roll_deg", 0.0))
-
-    # Grasp pose with the fixed roll, plus any configured wrist-flex offset.
-    sol = inverse_kinematics(cx, cy, z_grasp, pitch_deg=pitch, roll_deg=roll, limits=limits, signs=signs, dims=dims)
-    grasp_targets = dict(sol["targets"])
-    wf_offset = float(dims.get("wrist_flex_offset_deg", 0.0))
-    wf_lo, wf_hi = limits["wrist_flex"]
-    raw_wf = grasp_targets.get("wrist_flex", 0.0)
-    if wf_offset:
-        grasp_targets["wrist_flex"] = round(max(wf_lo, min(wf_hi, raw_wf + wf_offset)), 2)
-    grasp_targets["gripper"] = open_val
+    elongated = geom["length_mm"] >= ELONGATED_RATIO * geom["span_mm"]
+    width = geom["span_mm"] if elongated else geom["length_mm"]
+    closing_axis = (geom["long_axis_deg"] + 90.0) % 180.0 if elongated else None
 
     warnings: list[str] = []
-    if geom["span_mm"] > max_span_mm:
-        warnings.append(f"object span {geom['span_mm']:.1f} mm exceeds gripper max span {max_span_mm:.1f} mm")
-    arm._record(
-        "grasp_plan",
-        center_mm=[cx, cy],
-        roll_deg=roll,
-        span_mm=geom["span_mm"],
-        open_val=open_val,
-        wrist_flex=raw_wf,
-        wrist_flex_offset=wf_offset,
-        wrist_flex_applied=grasp_targets["wrist_flex"],
-        warnings=warnings,
-    )
+    if width > max_span_mm:
+        warnings.append(f"object width {width:.1f} mm exceeds gripper max span {max_span_mm:.1f} mm")
+    arm._record("grasp_plan", center_mm=[cx, cy], width_mm=round(width, 1),
+                closing_axis_deg=closing_axis, warnings=warnings)
 
-    # 4. Always open the jaws, then lower them onto the object, close, and lift.
-    arm.open_gripper(value=open_val, duration=0.4)
-    if on_step:
-        on_step("open")
-    arm.move_joints(grasp_targets, duration=1.0)
-    if on_step:
-        on_step("descend")
-    arm.close_gripper_force_limited(close_val=close_val)
-    if on_step:
-        on_step("close")
-    if not arm.dry_run:
-        time.sleep(0.25)
-    arm.hover(cx, cy, z=z_hover, pitch_deg=pitch, roll_deg=roll, duration=1.0)
-    if on_step:
-        on_step("lift")
-    return {"fallback": False, "center_mm": [cx, cy], "roll_deg": roll, "span_mm": geom["span_mm"], "warnings": warnings}
+    # 4. Lower the open jaws around the object, close, and lift.
+    res = arm.pick(cx, cy, z_grasp=z_grasp, z_hover=z_hover, pitch_deg=pitch,
+                   close_val=close_val, width_mm=width, closing_axis_deg=closing_axis)
+    return {"fallback": False, "center_mm": [cx, cy], "roll_deg": res["grasp_plan"]["roll_deg"],
+            "width_mm": width, "warnings": warnings}
 
 
 def monitor_step(arm: ArmPrimitives, step: dict, step_entries: list[dict]) -> dict:
@@ -816,15 +877,14 @@ def monitor_step(arm: ArmPrimitives, step: dict, step_entries: list[dict]) -> di
             seen.add(w)
             deduped.append(w)
 
-    live = arm.live_joints()
-    fk = forward_kinematics(live, signs=load_signs(arm.cfg), dims=load_dims(arm.cfg))
+    fk = arm.current_pose_mm()
 
     wrist_warn = [w for w in deduped if "wrist_flex" in w]
     if wrist_warn:
         suggestion = (
             "wrist_flex is near its mechanical limit during this step; reduce "
-            "grasp_pitch_deg in config/arm.json (currently -102°) or move the "
-            "grasp target closer to the arm base"
+            f"grasp_pitch_deg in config/arm.json (currently {arm.dims['grasp_pitch_deg']}°) "
+            "or move the grasp target closer to the arm base"
         )
     elif deduped:
         suggestion = "a joint missed its commanded target; check for collision, overload, or an out-of-reach target"
@@ -842,6 +902,125 @@ def monitor_step(arm: ArmPrimitives, step: dict, step_entries: list[dict]) -> di
     )
 
 
+def _retry_target(arm: ArmPrimitives, adjusted_point: list, img_shape: tuple[int, ...], H: np.ndarray) -> dict:
+    """Map a verifier's normalized point to a pick-able table target, or raise IKError."""
+    u, v = _norm_to_px(adjusted_point, img_shape[1], img_shape[0])
+    x_mm, y_mm = pixel_to_table_mm(H, u, v)
+    inverse_kinematics(
+        x_mm, y_mm, float(arm.dims["grasp_z_mm"]),
+        pitch_deg=float(arm.dims["grasp_pitch_deg"]),
+        limits=arm.limits, signs=arm.signs, dims=arm.dims,
+    )
+    return {"px": [round(u, 1), round(v, 1)], "xy_mm": [x_mm, y_mm]}
+
+
+def execute_closed_loop(
+    instruction: str,
+    compiled: dict,
+    frame_provider,
+    H: np.ndarray,
+    arm_url: str = "http://127.0.0.1:8765",
+    vlm_url: str = "http://127.0.0.1:8080/v1/chat/completions",
+    dry_run: bool = True,
+    max_retries: int = 2,
+    regrasp: bool = False,
+    cancel: threading.Event | None = None,
+) -> dict:
+    """Execute an already-compiled (approved) plan, verifying pick/place steps with bounded retry.
+
+    After each pick/place the arm moves through Home to the observe pose (jaws kept
+    as they are) so neither the arm nor a held object is in the camera's view of
+    the table, the VLM checks the result, and the arm returns Home. A pick whose
+    jaws closed empty fails regardless of the VLM's answer. A failed
+    pick is retried at the point where the object was seen. A failed place
+    re-picks the object where it was seen and places it at the original target;
+    if the object is not seen, the place cannot be retried and the run aborts.
+    `regrasp=True` re-localizes each pick target from the camera (run_regrasp).
+    `cancel` aborts the sequence (MotionAborted) before its next move once set.
+    """
+    if not compiled.get("valid") or compiled.get("has_clarify"):
+        raise RuntimeError("refusing to execute invalid compiled plan")
+
+    arm = ArmPrimitives(url=arm_url, dry_run=dry_run, cancel=cancel)
+    cam = {"frame_provider": frame_provider, "vlm_url": vlm_url, "H": H} if regrasp else None
+    verifications: list[dict] = []
+    aborted = False
+    abort_reason = ""
+    at_home = False
+    held_label: str | None = None
+
+    for idx, step in enumerate(compiled["steps"]):
+        cur_step = dict(step)
+        tool = cur_step["tool"]
+        if tool not in ("pick", "place"):
+            _run_monitored(arm, cur_step, cam)
+            at_home = tool == "home"
+            continue
+
+        obj_label = cur_step.get("label") if tool == "pick" else (held_label or cur_step.get("label"))
+        recovery: dict | None = None  # re-pick of a misplaced object before re-placing it
+        step_done = False
+        for attempt in range(max_retries + 1):
+            if recovery is not None:
+                _run_monitored(arm, recovery, cam)
+            start = len(arm.history)
+            _run_monitored(arm, cur_step, cam)
+            grips = [h for h in arm.history[start:] if h["action"] == "close_force_limited"]
+            arm.observe()
+            img_after = frame_provider()
+            arm.home(keep_gripper=True)
+            at_home = True
+            ver = verify_step(img_after, cur_step, vlm_url=vlm_url, object_label=obj_label, H=H,
+                              place_tolerance_mm=float(arm.dims["place_tolerance_mm"]))
+            if tool == "pick" and grips and not grips[-1]["holding"]:
+                ver["status"] = "retry"
+                ver["reason"] = f"gripper closed empty (position {grips[-1].get('live_pos')}); {ver['reason']}"
+            ver["step_index"] = idx
+            ver["attempt"] = attempt
+            verifications.append(ver)
+
+            if ver["status"] == "done":
+                step_done = True
+                break
+            if attempt >= max_retries:
+                abort_reason = ver["reason"] or f"{tool} failed verification"
+                break
+
+            adj = ver["adjusted_point"]
+            if adj is None:
+                if tool == "place":
+                    abort_reason = f"'{obj_label}' not seen on the table; cannot retry the place"
+                    break
+                continue  # pick: retry at the same point
+            try:
+                target = _retry_target(arm, adj, img_after.shape, H)
+            except IKError as exc:
+                abort_reason = f"adjusted retry target invalid: {exc}"
+                break
+            if tool == "pick":
+                cur_step.update(target)
+            else:
+                recovery = {"tool": "pick", "label": obj_label, **target}
+
+        if not step_done:
+            aborted = True
+            break
+        if tool == "pick":
+            held_label = obj_label
+
+    # Always end at Home (success or abort); keep the jaws so a held object is not crushed.
+    if not at_home:
+        arm.home(keep_gripper=True)
+
+    return {
+        "ok": not aborted,
+        "aborted": aborted,
+        "abort_reason": abort_reason,
+        "verifications": verifications,
+        "history": arm.history,
+    }
+
+
 def run_closed_loop(
     instruction: str,
     frame_provider,
@@ -852,11 +1031,7 @@ def run_closed_loop(
     H: np.ndarray | None = None,
     regrasp: bool = False,
 ) -> dict:
-    """Plan, execute, and verify pick/place steps with bounded retry and Home fallback.
-
-    `regrasp=True` re-observes each pick target while the gripper hovers above it
-    and grasps along the object's narrow axis (edge grasp) instead of its center.
-    """
+    """Plan from a fresh frame, then execute_closed_loop and save the run log."""
     img_before = frame_provider()
     if H is None:
         H, h_src = load_homography(img_before.shape[1], img_before.shape[0])
@@ -878,79 +1053,16 @@ def run_closed_loop(
             "run_dir": str(run_dir),
         }
 
-    arm = ArmPrimitives(url=arm_url, dry_run=dry_run)
-    cfg = load_config()
-    limits = load_limits(cfg)
-    signs = load_signs(cfg)
-    dims = load_dims(cfg)
-    cam = {"frame_provider": frame_provider, "vlm_url": vlm_url, "H": H} if regrasp else None
-    verifications: list[dict] = []
-    aborted = False
-    abort_reason = ""
-
-    for idx, step in enumerate(compiled["steps"]):
-        cur_step = dict(step)
-        if cur_step["tool"] not in ("pick", "place"):
-            start = len(arm.history)
-            _run_single_step(arm, cur_step, cam=cam)
-            monitor_step(arm, cur_step, arm.history[start:])
-            continue
-
-        step_done = False
-        for attempt in range(max_retries + 1):
-            start = len(arm.history)
-            _run_single_step(arm, cur_step, cam=cam)
-            monitor_step(arm, cur_step, arm.history[start:])
-            img_after = frame_provider()
-            ver = verify_step(img_after, cur_step, instruction, vlm_url=vlm_url)
-            ver["step_index"] = idx
-            ver["attempt"] = attempt
-            verifications.append(ver)
-
-            if ver["status"] == "done":
-                step_done = True
-                break
-            if ver["status"] == "abort" or attempt >= max_retries:
-                aborted = True
-                abort_reason = ver["reason"] or f"{cur_step['tool']} failed verification"
-                break
-
-            # Retry with adjusted point if provided and IK-valid
-            if ver["adjusted_point"] is not None:
-                u, v = _norm_to_px(ver["adjusted_point"], img_after.shape[1], img_after.shape[0])
-                x_mm, y_mm = pixel_to_table_mm(H, u, v)
-                z_check = float(dims.get("grasp_z_mm", 2.0)) if cur_step["tool"] == "pick" else float(dims.get("drop_z_mm", 8.0))
-                pitch_deg = float(dims.get("grasp_pitch_deg", -102.0))
-                try:
-                    inverse_kinematics(x_mm, y_mm, z_check, pitch_deg=pitch_deg, limits=limits, signs=signs, dims=dims)
-                    cur_step["px"] = [round(u, 1), round(v, 1)]
-                    cur_step["xy_mm"] = [x_mm, y_mm]
-                except IKError as exc:
-                    aborted = True
-                    abort_reason = f"adjusted retry target invalid: {exc}"
-                    break
-
-        if aborted or not step_done:
-            arm.home()
-            break
-
-    run_dir = save_run_log(instruction, img_before, vlm_res, compiled, arm.history, h_src)
-    plan_json_path = run_dir / "plan.json"
-    record = json.loads(plan_json_path.read_text())
-    record["verifications"] = verifications
-    record["aborted"] = aborted
-    record["abort_reason"] = abort_reason
-    plan_json_path.write_text(json.dumps(record, indent=2) + "\n")
-
-    return {
-        "ok": not aborted,
-        "aborted": aborted,
-        "abort_reason": abort_reason,
-        "compiled": compiled,
-        "verifications": verifications,
-        "history": arm.history,
-        "run_dir": str(run_dir),
-    }
+    res = execute_closed_loop(
+        instruction, compiled, frame_provider, H,
+        arm_url=arm_url, vlm_url=vlm_url, dry_run=dry_run,
+        max_retries=max_retries, regrasp=regrasp,
+    )
+    run_dir = save_run_log(
+        instruction, img_before, vlm_res, compiled, res["history"], h_src,
+        extra={k: res[k] for k in ("verifications", "aborted", "abort_reason")},
+    )
+    return {**res, "compiled": compiled, "run_dir": str(run_dir)}
 
 
 def _render_scene(objects: list[dict]) -> np.ndarray:
