@@ -32,6 +32,9 @@ from test_vlm import make_synthetic_desk, strip_code_fences  # noqa: E402
 
 CAMERA_CFG_PATH = ROOT / "config" / "camera.json"
 LOGS_DIR = ROOT / ".vlm_logs"
+MARKER_MM = 32.0  # printed marker size on the mat (camera.py --generate-mat)
+DROP_MARGIN_MM = 5.0  # kept free between a set-down object and a marker
+UNKNOWN_DROP_MM = 75.0  # side of the square assumed for an object that could not be measured
 
 
 def load_homography(width: int, height: int) -> tuple[np.ndarray, str]:
@@ -188,8 +191,63 @@ def _norm_to_px(pt: list | tuple, width: int, height: int) -> tuple[float, float
     return (float(pt[0]) / 1000.0) * width, (float(pt[1]) / 1000.0) * height
 
 
-def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray) -> dict:
-    """Convert normalized VLM coordinates to table mm and pre-validate IK & replay names."""
+def marker_rects_mm() -> dict[str, tuple]:
+    """The mat's markers in the arm's table frame, as cv2 rotated rectangles."""
+    cfg = json.loads(CAMERA_CFG_PATH.read_text()) if CAMERA_CFG_PATH.is_file() else {}
+    reg = np.asarray(cfg.get("arm_registration") or np.eye(3), dtype=np.float64)
+    r = MARKER_MM / 2.0
+    out = {}
+    for name, (x, y) in (cfg.get("world_corners_mm") or {}).items():
+        corners = np.array([[x - r, y - r, 1], [x - r, y + r, 1], [x + r, y + r, 1], [x + r, y - r, 1]]) @ reg.T
+        out[name] = cv2.minAreaRect((corners[:, :2] / corners[:, 2:3]).astype(np.float32))
+    return out
+
+
+def drop_footprint(x: float, y: float, geom: dict | None) -> tuple:
+    """Rotated rectangle (mm) an object covers when set down at (x, y): a place keeps its
+    orientation. Without a measured outline it is taken as a UNKNOWN_DROP_MM square."""
+    if geom is None:
+        return (float(x), float(y)), (UNKNOWN_DROP_MM, UNKNOWN_DROP_MM), 0.0
+    return (float(x), float(y)), (geom["length_mm"], geom["span_mm"]), geom["long_axis_deg"]
+
+
+def check_drop_spot(x: float, y: float, geom: dict | None, dims: dict) -> None:
+    """Raise ValueError when an object must not be set down with its centre at (x, y)."""
+    area = dims["drop_area_mm"]
+    if not (area["x"][0] <= x <= area["x"][1] and area["y"][0] <= y <= area["y"][1]):
+        raise ValueError(f"drop spot ({x:.0f}, {y:.0f}) mm is outside the safe area "
+                         f"(x {area['x'][0]:.0f} to {area['x'][1]:.0f}, y {area['y'][0]:.0f} to {area['y'][1]:.0f})")
+    center, (length, width), angle = drop_footprint(x, y, geom)
+    grown = (center, (length + 2 * DROP_MARGIN_MM, width + 2 * DROP_MARGIN_MM), angle)
+    for name, rect in marker_rects_mm().items():
+        if cv2.rotatedRectangleIntersection(grown, rect)[0] != cv2.INTERSECT_NONE:
+            raise ValueError(f"the object would cover marker ID {name}, which the camera needs")
+
+
+def with_drop_point(plan: dict, point: list[float]) -> dict:
+    """Copy of a raw VLM plan whose object is set down at `point` (normalized 0-1000).
+
+    Moves the plan's place step, or adds one after the pick when there is none.
+    """
+    steps = [dict(s) for s in plan.get("steps") or []]
+    tools = [s.get("tool") for s in steps]
+    if tools.count("pick") != 1 or tools.count("place") > 1:
+        raise ValueError("a drop spot needs a plan that picks up exactly one object")
+    if "place" in tools:
+        place = steps[tools.index("place")]
+    else:
+        place = {"tool": "place"}
+        steps.insert(tools.index("pick") + 1, place)
+    place.update(point=[float(v) for v in point], label="chosen drop spot")
+    return {**plan, "steps": steps}
+
+
+def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: np.ndarray | None = None) -> dict:
+    """Convert normalized VLM coordinates to table mm and pre-validate IK & replay names.
+
+    With the camera `frame` the plan was made from, place targets are also checked against
+    the safe area and the mat's markers, using the picked object's measured outline.
+    """
     h, w = img_shape[:2]
     cfg = load_config()
     limits = load_limits(cfg)
@@ -215,6 +273,9 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray) -> dict:
     raw_steps = plan.get("steps") or []
     if not raw_steps:
         all_valid = False
+
+    picked = next((s for s in raw_steps if s.get("tool") == "pick"), None)
+    geom = _picked_footprint(plan, picked, frame, H) if frame is not None and picked else None
 
     for step in raw_steps:
         cstep = dict(step)
@@ -248,6 +309,9 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray) -> dict:
                     sol_g = inverse_kinematics(x_mm, y_mm, z_grasp, pitch_deg=pitch_deg, limits=limits, signs=signs, dims=dims)
                     cstep["ik_preview"] = {"hover": sol_h["targets"], "grasp": sol_g["targets"], "pitch_used_deg": sol_g["pitch_used_deg"]}
                 elif tool == "place":
+                    if frame is not None:
+                        cstep["footprint_mm"] = cv2.boxPoints(drop_footprint(x_mm, y_mm, geom)).tolist()
+                        check_drop_spot(x_mm, y_mm, geom, dims)
                     sol_h = inverse_kinematics(x_mm, y_mm, z_hover, pitch_deg=pitch_deg, limits=limits, signs=signs, dims=dims)
                     sol_d = inverse_kinematics(x_mm, y_mm, z_drop, pitch_deg=pitch_deg, limits=limits, signs=signs, dims=dims)
                     cstep["ik_preview"] = {"hover": sol_h["targets"], "drop": sol_d["targets"], "pitch_used_deg": sol_d["pitch_used_deg"]}
@@ -275,10 +339,29 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray) -> dict:
     }
 
 
+def _picked_footprint(plan: dict, pick: dict, frame: np.ndarray, H: np.ndarray) -> dict | None:
+    """Measured outline of the object a pick step aims at, from the target box around its point."""
+    px, py = pick.get("point") or (-1, -1)
+    for t in plan.get("targets") or []:
+        box = t.get("bbox_2d")
+        if isinstance(box, list) and len(box) == 4 and box[0] <= px <= box[2] and box[1] <= py <= box[3]:
+            geom = measure_footprint(frame, box, H)
+            if geom is not None and geom["span_mm"] <= MAX_PLAUSIBLE_SPAN_MM:
+                return geom
+    return None
+
+
+def draw_mm_polygon(vis: np.ndarray, H: np.ndarray, corners_mm: list, color: tuple[int, int, int]) -> None:
+    """Outline a table-mm polygon on a camera frame."""
+    p = np.column_stack([np.asarray(corners_mm, dtype=np.float64), np.ones(len(corners_mm))]) @ np.linalg.inv(H).T
+    cv2.polylines(vis, [np.round(p[:, :2] / p[:, 2:3]).astype(np.int32)], True, color, 2, cv2.LINE_AA)
+
+
 def draw_overlay(img: np.ndarray, compiled: dict) -> np.ndarray:
     """Return a copy of img with target boxes, step crosshairs, pick->place arrows, and plan banner."""
     vis = img.copy()
     h, w = vis.shape[:2]
+    H, _ = load_homography(w, h)
 
     for t in compiled.get("targets") or []:
         bbox = t.get("bbox_2d")
@@ -296,6 +379,8 @@ def draw_overlay(img: np.ndarray, compiled: dict) -> np.ndarray:
         tool = step.get("tool", "")
         xy = step.get("xy_mm", ["?", "?"])
         color = (0, 255, 0) if step.get("valid") else (0, 0, 255)
+        if step.get("footprint_mm"):
+            draw_mm_polygon(vis, H, step["footprint_mm"], color)
         cv2.drawMarker(vis, (ix, iy), (0, 0, 0), cv2.MARKER_CROSS, 24, 4)
         cv2.drawMarker(vis, (ix, iy), color, cv2.MARKER_CROSS, 22, 2)
         tag = f"{idx}:{tool} ({xy[0]:.0f},{xy[1]:.0f}mm)"
@@ -1042,7 +1127,7 @@ def run_closed_loop(
         h_src = "provided"
 
     vlm_res = plan_from_image(img_before, instruction, vlm_url=vlm_url)
-    compiled = compile_plan(vlm_res["plan"], img_before.shape, H)
+    compiled = compile_plan(vlm_res["plan"], img_before.shape, H, frame=img_before)
 
     if compiled.get("has_clarify") or not compiled.get("valid"):
         run_dir = save_run_log(instruction, img_before, vlm_res, compiled, [], h_src)
@@ -1230,7 +1315,7 @@ def main() -> int:
 
     H, h_src = load_homography(img.shape[1], img.shape[0])
     vlm_res = plan_from_image(img, args.prompt, vlm_url=args.vlm_url)
-    compiled = compile_plan(vlm_res["plan"], img.shape, H)
+    compiled = compile_plan(vlm_res["plan"], img.shape, H, frame=img if args.image else None)
 
     print(f"Summary: {compiled['summary']} ({vlm_res['elapsed_s']}s, homography={h_src})")
     print(json.dumps(compiled, indent=2))

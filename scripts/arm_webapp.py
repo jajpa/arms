@@ -39,6 +39,7 @@ from arm_config import (  # noqa: E402
     release_seconds,
     save_replays,
 )
+from kinematics import load_dims  # noqa: E402
 from motor_guard import client as motor_guard  # noqa: E402
 from motor_guard.rules import load_limits as guard_limits  # noqa: E402
 from camera import (  # noqa: E402
@@ -49,12 +50,14 @@ from camera import (  # noqa: E402
 )
 from vlm_agent import (  # noqa: E402
     compile_plan,
+    draw_mm_polygon,
     draw_overlay,
     execute_closed_loop,
     execute_plan,
     load_homography,
     plan_from_image,
     save_run_log,
+    with_drop_point,
 )
 from xbox_teleop import Pad  # noqa: E402
 
@@ -1092,6 +1095,7 @@ INDEX_HTML = r"""<!doctype html>
   }
   button:hover { background: #18181b; border-color: #3f3f46; }
   button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
   button.primary { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); font-weight: 600; }
   button.primary:hover { background: #e4e4e7; border-color: #e4e4e7; }
   button.danger { color: var(--destructive); border-color: rgba(248,113,113,.35); }
@@ -1369,6 +1373,7 @@ INDEX_HTML = r"""<!doctype html>
         <div class="toolbar" style="margin-bottom:12px">
           <button id="vision-refresh">Refresh frame</button>
           <button id="vision-calibrate">Calibrate ArUco</button>
+          <button id="vision-drop" disabled title="Plan a pick first">Set drop spot</button>
           <label class="live-toggle"><input type="checkbox" id="vision-grid" checked> Metric grid</label>
           <label class="live-toggle"><input type="checkbox" id="vision-overlay" checked> Plan overlay</label>
         </div>
@@ -2118,7 +2123,44 @@ let visionPollTimer = null;
 function visionFrameUrl() {
   const g = $("vision-grid").checked ? 1 : 0;
   const o = $("vision-overlay").checked ? 1 : 0;
-  return `/api/vision/frame.jpg?grid=${g}&overlay=${o}&t=${Date.now()}`;
+  return `/api/vision/frame.jpg?grid=${g}&overlay=${o}&area=${dropMode ? 1 : 0}&t=${Date.now()}`;
+}
+// While on, a click on the picture moves the plan's drop spot instead of reading coordinates.
+let dropMode = false;
+function setDropMode(on) {
+  dropMode = on;
+  $("vision-drop").classList.toggle("primary", on);
+  $("vision-drop").textContent = on ? "Click the picture…" : "Set drop spot";
+  $("vision-click-mm").textContent = on
+    ? "Click where the object should go, inside the yellow area. Press the button again to cancel."
+    : "Click image to read table (X, Y) mm";
+  $("vision-frame").src = visionFrameUrl();
+}
+async function setDropSpot(u, v) {
+  try {
+    const r = await fetch("/api/vision/drop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ u, v }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      setStatus(d.error || "could not set the drop spot", "err");
+      return;
+    }
+    renderPlan(d);
+    const place = d.compiled.steps.find(s => s.tool === "place");
+    if (place.valid) {
+      setDropMode(false);
+      setStatus(`Drop spot set to (${place.xy_mm[0]}, ${place.xy_mm[1]}) mm`
+        + (d.compiled.valid ? ". Ready to execute" : ", but another step is invalid"), d.compiled.valid ? "ok" : "err");
+    } else {
+      $("vision-frame").src = visionFrameUrl();
+      setStatus(`Not a usable drop spot: ${place.error}. Click another place.`, "err");
+    }
+  } catch (e) {
+    setStatus("drop spot request failed: " + e.message, "err");
+  }
 }
 function setStatus(text, kind = "idle") {
   const el = $("vision-status");
@@ -2244,6 +2286,9 @@ function renderPlan(d) {
   $("vp-raw-details").hidden = false;
   $("vision-exec-dry").disabled = !valid;
   $("vision-exec-live").disabled = !valid;
+  const picks = (c.steps || []).filter(s => s.tool === "pick").length;
+  $("vision-drop").disabled = picks !== 1;
+  $("vision-drop").title = picks === 1 ? "Choose on the picture where the object goes" : "Needs a plan that picks up one object";
 
   // Show the clarification response box when the planner asks a question.
   const clarifyWrap = $("vision-clarify-wrap");
@@ -2287,6 +2332,7 @@ $("vision-prompt").addEventListener("keydown", (e) => {
     $("vision-plan").click();
   }
 });
+$("vision-drop").addEventListener("click", () => setDropMode(!dropMode));
 $("vision-refresh").addEventListener("click", () => refreshVision(true));
 $("vision-grid").addEventListener("change", () => { $("vision-frame").src = visionFrameUrl(); });
 $("vision-overlay").addEventListener("change", () => { $("vision-frame").src = visionFrameUrl(); });
@@ -2311,6 +2357,7 @@ $("vision-frame").addEventListener("click", async (e) => {
   if (!rect.width || !rect.height || !img.naturalWidth) return;
   const u = (e.clientX - rect.left) * (img.naturalWidth / rect.width);
   const v = (e.clientY - rect.top) * (img.naturalHeight / rect.height);
+  if (dropMode) { await setDropSpot(u, v); return; }
   const r = await fetch("/api/vision/pixel_to_mm", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2344,7 +2391,10 @@ $("vision-plan").addEventListener("click", async () => {
     }
     renderPlan(d);
     const valid = Boolean(d.compiled && d.compiled.valid);
-    setStatus(valid ? `Planned in ${d.elapsed_s}s — ready to execute` : `Planned in ${d.elapsed_s}s (${d.compiled && d.compiled.has_clarify ? "clarification needed" : "invalid plan"})`, valid ? "ok" : "err");
+    const badDrop = ((d.compiled && d.compiled.steps) || []).find(s => s.tool === "place" && !s.valid);
+    setStatus(valid ? `Planned in ${d.elapsed_s}s — ready to execute`
+      : badDrop ? `Planned, but ${badDrop.error}. Press Set drop spot to choose another.`
+      : `Planned in ${d.elapsed_s}s (${d.compiled && d.compiled.has_clarify ? "clarification needed" : "invalid plan"})`, valid ? "ok" : "err");
     $("vision-frame").src = visionFrameUrl();
   } catch (e) {
     setStatus("plan request failed: " + e.message, "err");
@@ -2761,7 +2811,7 @@ def _vision_status() -> dict:
         }
 
 
-def _vision_frame_jpeg(show_grid: bool = True, show_overlay: bool = True) -> bytes:
+def _vision_frame_jpeg(show_grid: bool = True, show_overlay: bool = True, show_area: bool = False) -> bytes:
     cam = _get_camera_service()
     vis = cam.grab_frame()
     with VISION_LOCK:
@@ -2771,6 +2821,10 @@ def _vision_frame_jpeg(show_grid: bool = True, show_overlay: bool = True) -> byt
         vis = draw_metric_grid(vis, H)
     if compiled is not None:
         vis = draw_overlay(vis, compiled)
+    if show_area:
+        (x0, x1), (y0, y1) = (load_dims(CFG)["drop_area_mm"][k] for k in "xy")
+        H, _ = load_homography(vis.shape[1], vis.shape[0])
+        draw_mm_polygon(vis, H, [[x0, y0], [x0, y1], [x1, y1], [x1, y0]], (0, 220, 255))
     ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
     return buf.tobytes() if ok else b""
 
@@ -2833,7 +2887,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/vision/frame.jpg":
             show_grid = qs.get("grid", ["1"])[0] != "0"
             show_overlay = qs.get("overlay", ["1"])[0] != "0"
-            body = _vision_frame_jpeg(show_grid=show_grid, show_overlay=show_overlay)
+            show_area = qs.get("area", ["0"])[0] == "1"
+            body = _vision_frame_jpeg(show_grid=show_grid, show_overlay=show_overlay, show_area=show_area)
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Cache-Control", "no-store")
@@ -2911,7 +2966,7 @@ class Handler(BaseHTTPRequestHandler):
                 live = cam.mode == "live"
                 H, src = load_homography(frame.shape[1], frame.shape[0])
                 vlm_res = plan_from_image(frame, instruction, vlm_url=VLM_CHAT_URL)
-                compiled = compile_plan(vlm_res["plan"], frame.shape, H)
+                compiled = compile_plan(vlm_res["plan"], frame.shape, H, frame=frame)
                 with VISION_LOCK:
                     VISION_STATE.update({
                         "plan_frame": frame,
@@ -2948,9 +3003,31 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 H, src = load_homography(frame.shape[1], frame.shape[0])
                 vlm_res = plan_from_image(frame, instruction, vlm_url=VLM_CHAT_URL, followup=followup)
-                compiled = compile_plan(vlm_res["plan"], frame.shape, H)
+                compiled = compile_plan(vlm_res["plan"], frame.shape, H, frame=frame)
                 with VISION_LOCK:
                     VISION_STATE.update({"plan_vlm": vlm_res, "plan_h_src": src, "last_compiled": compiled, "error": None})
+                self._send_json({"elapsed_s": vlm_res["elapsed_s"], "compiled": compiled, "homography_source": src})
+                return
+            if self.path == "/api/vision/drop":
+                u, v = float(data["u"]), float(data["v"])
+                with VISION_LOCK:
+                    if VISION_STATE["running"]:
+                        self._send_json({"error": "the plan is running; stop it before moving the drop spot"}, 409)
+                        return
+                    vlm_res, frame = VISION_STATE["plan_vlm"], VISION_STATE["plan_frame"]
+                    if vlm_res is None or frame is None:
+                        self._send_json({"error": "plan a pick first, then set where to put it down"}, 409)
+                        return
+                    h, w = frame.shape[:2]
+                    try:
+                        plan = with_drop_point(vlm_res["plan"], [u / w * 1000.0, v / h * 1000.0])
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, 400)
+                        return
+                    H, src = load_homography(w, h)
+                    compiled = compile_plan(plan, frame.shape, H, frame=frame)
+                    VISION_STATE.update({"plan_vlm": {**vlm_res, "plan": plan}, "plan_h_src": src,
+                                         "last_compiled": compiled, "error": None})
                 self._send_json({"elapsed_s": vlm_res["elapsed_s"], "compiled": compiled, "homography_source": src})
                 return
             if self.path == "/api/vision/execute":

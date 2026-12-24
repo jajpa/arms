@@ -246,6 +246,10 @@ Open **http://127.0.0.1:8765**.
   torque, and why. **Clear safety** allows it again.
 - **Partial mode**: if a joint is missing, the five responders still work and the
   missing joint is shown offline. **Reconnect** rescans the bus.
+- **Vision tab**: describe a pick, press **Plan**, then **Set drop spot** and click the
+  picture to choose where the object goes. The outline shows the space it will take;
+  spots outside the yellow area (`drop_area_mm`) or over a marker are refused, also
+  when the model chose them.
 - **Hold / Release**: Hold energizes the arm where it is. Release goes Home, lowers
   the gripper to the table (`rest_pose` in `config/arm.json`) and then turns the
   torque off. If the arm cannot reach Home it keeps holding and says why.

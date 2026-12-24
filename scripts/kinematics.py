@@ -75,6 +75,10 @@ DEFAULT_DIMS = {
     # of snapping fully open. Unvalidated: live places drifted 18-67 mm, and whether
     # the release or a grasp/tracking offset causes that is not yet isolated.
     "gripper_release_pct": 20.0,
+    # Where the centre of an object may be set down (table mm). Nearer than x = 190 the
+    # gripper parks beside it at Home; farther than 255 the fins pass a stapler-sized
+    # object with less than 1.5 mm to spare.
+    "drop_area_mm": {"x": [190.0, 255.0], "y": [-75.0, 75.0]},
     # A place is verified when the object is seen within this distance of its target.
     "place_tolerance_mm": 25.0,
     # Verification pose reached from Home: Home's shoulder, forearm raised and the
