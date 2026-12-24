@@ -41,7 +41,7 @@ DEFAULT_DIMS = {
     # grasping and when releasing at place (tip_z_for_fingertip).
     "grasp_z_mm": 2.0,
     "drop_z_mm": 5.0,
-    "hover_z_mm": 80.0,
+    "hover_z_mm": 105.0,
     "grasp_pitch_deg": -97.0,
     "gripper_open": 92.0,
     # Gripper % at which the fin tips just touch. Closing further squeezes the fins
@@ -50,7 +50,7 @@ DEFAULT_DIMS = {
     "gripper_close": 7.0,
     "gripper_max_span_mm": 50.0,
     # Gap left between the object and each jaw before closing (plan_grasp, pick).
-    "grasp_clearance_mm": 6.0,
+    "grasp_clearance_mm": 8.0,
     # Every arm move's duration is multiplied by this (2 = half speed while testing).
     "motion_duration_scale": 1.0,
     # Body-joint load (%) that, held for a few reads during a move, means the arm is

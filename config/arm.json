@@ -8,7 +8,7 @@
         "z_floor_mm": -5.0,
         "grasp_z_mm": 2.0,
         "drop_z_mm": 8.0,
-        "hover_z_mm": 80.0,
+        "hover_z_mm": 105.0,
         "grasp_pitch_deg": -90.0,
         "gripper_open": 92.0,
         "gripper_close": 7.0,

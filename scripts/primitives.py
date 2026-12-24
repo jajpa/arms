@@ -50,6 +50,11 @@ PRE_CONTACT_MM = 8.0
 DESCEND_STEP_MM = 25.0
 # The elbow-centering step before a big shoulder_lift drop keeps the gripper this high.
 ELBOW_CENTER_MIN_Z_MM = 40.0
+# From a folded pose (shoulder_lift below this) the gripper is raised to this elbow/wrist
+# pose, then turned and opened up there, before it reaches out (see _unfold).
+FOLDED_LIFT_DEG = -70.0
+RAISED_ELBOW_DEG = 80.0
+RAISED_WRIST_DEG = 16.0
 # Gripper height kept at Home while an object is held (see home()).
 CARRY_MIN_Z_MM = 60.0
 SETTLE_S = 0.3
@@ -342,6 +347,18 @@ class ArmPrimitives:
             lift += step
         return round(new_lift, 2)
 
+    def _unfold(self, targets: dict[str, float]) -> None:
+        """Raise, turn and open the gripper over the base before a folded arm reaches out.
+
+        Going straight from Home to a hover swings the opening jaws low across the near
+        half of the mat, through an object lying there.
+        """
+        cur = self.live_joints()
+        if cur.get("shoulder_lift", 0.0) > FOLDED_LIFT_DEG or targets["shoulder_lift"] < FOLDED_LIFT_DEG:
+            return
+        self.move_joints({"elbow_flex": min(cur["elbow_flex"], RAISED_ELBOW_DEG), "wrist_flex": RAISED_WRIST_DEG})
+        self.move_joints({j: v for j, v in targets.items() if j in ("shoulder_pan", "wrist_roll", "gripper")})
+
     def move_ee(
         self,
         x: float,
@@ -373,6 +390,7 @@ class ArmPrimitives:
             pitch_used_deg=sol["pitch_used_deg"],
             fk_error_mm=sol["fk_error_mm"],
         )
+        self._unfold(targets)
         self.move_joints(targets, duration=duration, wait=wait)
         return sol
 
@@ -608,6 +626,10 @@ class ArmPrimitives:
                 pose["elbow_flex"] -= 1.0
             home_pose["elbow_flex"] = round(pose["elbow_flex"], 2)
         self._record("home", duration=duration, keep_gripper=keep_gripper, elbow_flex=home_pose.get("elbow_flex"))
+        if self.live_joints().get("shoulder_lift", 0.0) > FOLDED_LIFT_DEG:
+            # The way out in reverse (_unfold): fold up high, then lower over the base.
+            self.move_joints({"shoulder_lift": home_pose["shoulder_lift"], "wrist_flex": RAISED_WRIST_DEG,
+                              "elbow_flex": min(float(home_pose["elbow_flex"]), RAISED_ELBOW_DEG)}, duration=duration)
         return self.move_joints(home_pose, duration=duration, wait=True)
 
     def observe(self, duration: float = 1.5) -> dict:
