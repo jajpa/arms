@@ -64,10 +64,8 @@ DEFAULT_DIMS = {
     "gripper_gap_at_zero_mm": -4.0,
     "gripper_gap_per_pct": 0.54,
     "wrist_roll_deg": 0.0,
-    "gripper_load_threshold_pct": 20.0,
-    # The jaws close in steps this size and stop at gripper_load_threshold_pct, so the
-    # servo never works against a rigid object with a far-off goal.
-    "gripper_close_step_pct": 2.0,
+    # The jaws stop closing at this load. The motor guard cuts the torque at 50 % held for 1 s.
+    "gripper_load_threshold_pct": 40.0,
     # Settled gripper load at or above which the jaws hold something. Position cannot
     # tell: the soft fins wrap an object and let the tips close almost fully.
     "gripper_hold_load_pct": 12.0,

@@ -26,8 +26,9 @@ class Limits:
     alarm_seconds: float = 10.0
     # A stalled servo's load flickers: a dip shorter than this does not restart the timer.
     dip_seconds: float = 0.3
-    # Consecutive reads, so one corrupted byte does not drop the arm.
-    temperature_samples: int = 2
+    # Consecutive reads. About 1 in 100 temperatures from the wrist and gripper motors is
+    # wrong by up to 20 C, sometimes two in a row; real heat is there in every read.
+    temperature_samples: int = 5
     # Every goal is refused for this long after a torque cut, which ends a running motion loop.
     hold_seconds: float = 1.0
     # A motor whose load has not been read for this long may not be driven.

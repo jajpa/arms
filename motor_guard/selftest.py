@@ -153,10 +153,11 @@ def check_rules():
     assert first(load=70.0, dip_at=(0.5, 0.7)) == ("load", 1.0)
     assert first(load=70.0, dip_at=(0.5, 1.0)) == ("load", 2.0)
     assert first(temp=40.0) is None
-    assert first(temp=41.0) == ("temperature", 0.1)
+    assert first(temp=41.0) == ("temperature", 0.4)
+    watch = MotorWatch(lim)
+    for i in range(100):  # wrong reads come alone or in short runs
+        assert watch.judge(i / 10, 0.0, 55.0 if i % 10 < 4 else 34.0) is None
     assert first(status=0x04) == ("alarm", 10.0)
-    glitch = MotorWatch(lim)
-    assert glitch.judge(0.0, 0.0, 200.0) is None and glitch.judge(0.1, 0.0, 30.0) is None
 
 
 def check_hook():
@@ -182,7 +183,7 @@ def run():
     from .server import GuardServer
 
     check_rules()
-    print("ok  rules: 50% for 1.0 s, above 40 C, flicker, one bad reading")
+    print("ok  rules: 50% for 1.0 s, above 40 C, flicker, bad readings")
 
     limits = load_limits()
     assert limits == Limits(motors=limits.motors), "config/motor_guard.json differs from the agreed limits"
