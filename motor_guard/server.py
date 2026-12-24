@@ -238,6 +238,13 @@ class GuardedPort:
             if motor.failures:
                 raise MotorGuardError(f"{motor.name} does not report its load, so it may not be driven")
 
+    def _too_hot(self, motor: Motor) -> bool:
+        """Like the watch, never judge by a single read: one corrupted byte is not heat."""
+        if motor.sample["temperature_c"] <= self.limits.temperature_limit_c:
+            return False
+        self._sample([motor])
+        return motor.sample["temperature_c"] > self.limits.temperature_limit_c
+
     def _motor(self, id: int) -> Motor:
         if id not in self.motors:
             raise MotorGuardError(f"motor {id} is not in config/motor_guard.json")
@@ -258,7 +265,7 @@ class GuardedPort:
             if motor.latch is not None:
                 raise MotorGuardError(f"{motor.latch['message']}. Find the cause, then clear the guard")
             self._need_eyes(motor)
-            if motor.sample["temperature_c"] > self.limits.temperature_limit_c:
+            if self._too_hot(motor):
                 raise MotorGuardError(f"{motor.name} is at {motor.sample['temperature_c']} C; let it cool first")
         for motor in motors:
             if not motor.sample["torque"]:
@@ -380,7 +387,7 @@ class GuardedPort:
             for m in self.motors.values():
                 if m.latch is None:
                     continue
-                if m.present and m.sample["temperature_c"] > self.limits.temperature_limit_c:
+                if m.present and self._too_hot(m):
                     refused[m.name] = f"still {m.sample['temperature_c']} C; wait until it cools"
                     continue
                 m.latch = None

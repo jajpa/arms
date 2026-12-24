@@ -308,6 +308,8 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: n
                     sol_h = inverse_kinematics(x_mm, y_mm, z_hover, pitch_deg=pitch_deg, limits=limits, signs=signs, dims=dims)
                     sol_g = inverse_kinematics(x_mm, y_mm, z_grasp, pitch_deg=pitch_deg, limits=limits, signs=signs, dims=dims)
                     cstep["ik_preview"] = {"hover": sol_h["targets"], "grasp": sol_g["targets"], "pitch_used_deg": sol_g["pitch_used_deg"]}
+                    if step is picked and geom is not None and _plausible(geom, x_mm, y_mm):
+                        cstep["object"] = geom  # measured already: run_regrasp need not look again
                 elif tool == "place":
                     if frame is not None:
                         cstep["footprint_mm"] = cv2.boxPoints(drop_footprint(x_mm, y_mm, geom)).tolist()
@@ -845,37 +847,15 @@ def _plausible(geom: dict, ref_x: float, ref_y: float) -> bool:
     return math.hypot(geom["center_mm"][0] - ref_x, geom["center_mm"][1] - ref_y) <= MAX_RECENTER_MM
 
 
-def run_regrasp(
-    arm: ArmPrimitives,
-    step: dict,
-    frame_provider,
-    vlm_url: str,
-    H: np.ndarray,
-) -> dict:
-    """Re-localized pick: hover open -> re-observe -> descend with the jaw gap around
-    the object (see `plan_grasp`) -> force-limited close -> lift.
+def _look_for_object(arm: ArmPrimitives, label: str, x: float, y: float, frame_provider, vlm_url: str,
+                     H: np.ndarray) -> dict | None:
+    """Move out of the camera's view, take a new picture and measure the object near (x, y).
 
-    Localization runs twice: once from the clear view before the gripper occludes
-    the object, and again while hovering. The hover view is validated and, if
-    implausible (occluded), the clear-view result is used instead; only if neither
-    works does it fall back to the plan center. The object's span is checked against
-    `gripper_max_span_mm`; its long axis (Hough lines, else the VLM outline) sets the
-    wrist roll so the jaws close across an elongated object.
+    When the clear view gives no clean outline, the object is looked at again from the
+    hover. That view is validated and, if implausible (occluded), the clear-view result
+    is used instead. None when neither works.
     """
-    dims = arm.dims
-
-    z_hover = float(dims["hover_z_mm"])
-    z_grasp = float(dims["grasp_z_mm"])
-    pitch = float(dims["grasp_pitch_deg"])
-    open_val = float(dims["gripper_open"])
-    close_val = float(dims["gripper_close"])
-    max_span_mm = float(dims["gripper_max_span_mm"])
-
-    label = str(step.get("label") or "target object")
-    x, y = step["xy_mm"]
-    arm._record("regrasp", label=label, plan_xy_mm=[x, y])
-
-    # 0. Clear-view localization: the arm may still be above the table from the
+    # The arm may still be above the table from the
     #    previous step (e.g. a hover over this very object), so take the frame
     #    from the observe pose and come back through Home.
     arm.observe()
@@ -889,14 +869,12 @@ def run_regrasp(
 
     hover_x, hover_y = pre_geom["center_mm"] if pre_geom is not None else [x, y]
 
-    # 1. Open the jaws and hover above the (best-known) center.
-    arm.hover(hover_x, hover_y, z=z_hover, pitch_deg=pitch, roll_deg=0.0, gripper=open_val, duration=1.5)
-
-    # 2. A clear-view segmentation fixes width, axis and centre; the hover view has
-    #    the gripper over the object, so it is only consulted without one.
+    # A clear-view segmentation fixes width, axis and centre, and the pick can go
+    #    straight there. Without one, open the jaws, hover and look again.
     if pre_geom is not None and pre_geom.get("source") == "segment":
         loc, geom = pre_loc, pre_geom
     else:
+        arm.hover(hover_x, hover_y, roll_deg=0.0, gripper=float(arm.dims["gripper_open"]))
         loc, geom = _localize_geometry(frame_provider(), label, vlm_url, H)
         if geom is not None and not _plausible(geom, hover_x, hover_y):
             geom = None
@@ -906,11 +884,9 @@ def run_regrasp(
         geom = pre_geom
     if geom is None:
         arm._record("regrasp_fallback", reason=loc.get("reason") or "no usable localization")
-        res = arm.pick(x, y, z_grasp=z_grasp, z_hover=z_hover, pitch_deg=pitch, close_val=close_val)
-        return {"fallback": True, "reason": loc.get("reason"), "center_mm": [x, y],
-                "roll_deg": res["grasp_plan"]["roll_deg"]}
+        return None
 
-    # 2b. Measure the orientation deterministically from the clear-view edges: the
+    # Measure the orientation deterministically from the clear-view edges: the
     # VLM quad is unreliable for rotation, so Hough lines win when they are present.
     bbox_for_ori = (pre_loc.get("bbox_2d") if isinstance(pre_loc.get("bbox_2d"), list) and len(pre_loc["bbox_2d"]) == 4
                     else (loc.get("bbox_2d") if isinstance(loc.get("bbox_2d"), list) and len(loc["bbox_2d"]) == 4 else None))
@@ -921,6 +897,43 @@ def run_regrasp(
         geom["long_axis_deg"] = ori_deg
         geom["short_axis_deg"] = round((ori_deg + 90.0) % 180.0, 2)
         geom["source"] = f"{geom.get('source')}+hough({n_lines} lines)"
+    return geom
+
+
+def run_regrasp(
+    arm: ArmPrimitives,
+    step: dict,
+    frame_provider,
+    vlm_url: str,
+    H: np.ndarray,
+) -> dict:
+    """Pick with the jaws fitted to the object's outline: descend around it (see
+    `plan_grasp`), close until the load limit, lift.
+
+    The outline is the one measured in the picture the plan was made from (the step's
+    `object`): nothing moves between planning and picking. Without it (not measurable
+    there, or a retry after the object may have been nudged) the arm looks again. If
+    that fails too, it picks at the planned point. The object's span is checked against
+    `gripper_max_span_mm`; its long axis sets the wrist roll so the jaws close across an
+    elongated object.
+    """
+    dims = arm.dims
+
+    z_hover = float(dims["hover_z_mm"])
+    z_grasp = float(dims["grasp_z_mm"])
+    pitch = float(dims["grasp_pitch_deg"])
+    close_val = float(dims["gripper_close"])
+    max_span_mm = float(dims["gripper_max_span_mm"])
+
+    label = str(step.get("label") or "target object")
+    x, y = step["xy_mm"]
+    geom = step.get("object")
+    arm._record("regrasp", label=label, plan_xy_mm=[x, y], measured_in_plan=geom is not None)
+    if geom is None:
+        geom = _look_for_object(arm, label, x, y, frame_provider, vlm_url, H)
+    if geom is None:
+        res = arm.pick(x, y, z_grasp=z_grasp, z_hover=z_hover, pitch_deg=pitch, close_val=close_val)
+        return {"fallback": True, "center_mm": [x, y], "roll_deg": res["grasp_plan"]["roll_deg"]}
 
     arm._record(
         "localize",
@@ -932,7 +945,7 @@ def run_regrasp(
         long_axis_deg=geom["long_axis_deg"],
     )
 
-    # 3. Replan the grasp from the measured boundaries. The TCP sits between the
+    # Plan the grasp from the measured boundaries. The TCP sits between the
     #    parallel jaws, so it goes on the object's centre. An elongated object is
     #    gripped across its short axis (wrist rolled to it); a roundish one keeps
     #    the configured roll and is treated as wide as its longest side.
@@ -947,7 +960,7 @@ def run_regrasp(
     arm._record("grasp_plan", center_mm=[cx, cy], width_mm=round(width, 1),
                 closing_axis_deg=closing_axis, warnings=warnings)
 
-    # 4. Lower the open jaws around the object, close, and lift.
+    # Lower the open jaws around the object, close, and lift.
     res = arm.pick(cx, cy, z_grasp=z_grasp, z_hover=z_hover, pitch_deg=pitch,
                    close_val=close_val, width_mm=width, closing_axis_deg=closing_axis)
     return {"fallback": False, "center_mm": [cx, cy], "roll_deg": res["grasp_plan"]["roll_deg"],
@@ -1063,6 +1076,8 @@ def execute_closed_loop(
         recovery: dict | None = None  # re-pick of a misplaced object before re-placing it
         step_done = False
         for attempt in range(max_retries + 1):
+            if attempt:
+                cur_step.pop("object", None)  # the failed attempt may have nudged it: look again
             if recovery is not None:
                 _run_monitored(arm, recovery, cam)
             start = len(arm.history)

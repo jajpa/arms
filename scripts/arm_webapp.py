@@ -59,6 +59,7 @@ from vlm_agent import (  # noqa: E402
     save_run_log,
     with_drop_point,
 )
+from smooth_motion import Path as JointPath, follow  # noqa: E402
 from xbox_teleop import Pad  # noqa: E402
 
 CFG = load_config()
@@ -72,6 +73,10 @@ HOST = "127.0.0.1"
 PORT = 8765
 
 GUARD_INTERVAL = 0.1
+
+MOVE_RAMP = 0.2  # share of a move spent speeding up, and again slowing down
+GOAL_NEAR = 12.0  # a goal further than this (deg, gripper %) from the joint is not one it is resting on
+LOAD_STOP_READS = 2  # consecutive reads (20 ms apart) at the load that stops the gripper
 
 COLLISION = CFG["safety"].get("collision", {})
 COLLISION_ENABLED = bool(COLLISION.get("enabled", True))
@@ -429,6 +434,8 @@ def get_state():
         "id": ARM_ID,
         "torque_on": False,
         "moving": move_state["running"],
+        "move_error": move_state.get("error"),
+        "load_stop_pct": move_state.get("load_stop_pct"),
         "replay": get_replay_status(),
         "pad": get_pad_state(),
         "error": None,
@@ -531,28 +538,78 @@ def get_telemetry():
     return {"error": None, "joints": out}
 
 
-def _move(targets, duration):
-    global torque_on
-    move_state.update({"running": True, "stop": False, "targets": targets})
-    try:
-        energize()
-        with robot_lock:
-            obs = robot.get_observation()
-        start = {j: obs[f"{j}.pos"] for j in targets}
-        steps = max(1, int(duration * 50))
-        for i in range(1, steps + 1):
-            a = i / steps
-            action = {f"{j}.pos": start[j] + (targets[j] - start[j]) * a for j in targets}
-            stamp = time.monotonic()
-            for joint in targets:
-                last_cmd[joint] = stamp
+def _goals_and_positions(joints):
+    """Where the joints were last sent, and where they are (deg, gripper %)."""
+    with robot_lock:
+        cal = robot.bus.calibration
+        goal = robot.bus.sync_read("goal_position", list(joints), normalize=False)
+        pos = robot.bus.sync_read("present_position", list(joints), normalize=False)
+    return ({j: normalized_from_raw(j, goal[j], cal) for j in joints},
+            {j: normalized_from_raw(j, pos[j], cal) for j in joints})
+
+
+def _send_step(goals):
+    """Send one step of a move. False when the move was told to stop."""
+    stamp = time.monotonic()
+    for joint in goals:
+        last_cmd[joint] = stamp
+    with robot_lock:
+        # Checked under the lock: a contact stop writes its own goal, which a
+        # late step must not overwrite.
+        if move_state["stop"]:
+            return False
+        robot.send_action({f"{j}.pos": v for j, v in goals.items()})
+    return True
+
+
+def _ease(u):
+    """Progress of a move at time fraction u: speeds up and slows down over MOVE_RAMP each."""
+    r = MOVE_RAMP
+    if u < r:
+        return u * u / (2.0 * r * (1.0 - r))
+    if u > 1.0 - r:
+        return 1.0 - (1.0 - u) ** 2 / (2.0 * r * (1.0 - r))
+    return (u - r / 2.0) / (1.0 - r)
+
+
+def _move(targets, duration, stop_load_pct=None):
+    """Ramp to `targets`. With `stop_load_pct`, the gripper stops where its load reaches it."""
+    energize()
+    goal, pos = _goals_and_positions(targets)
+    # A loaded joint rests a few degrees short of its goal. Starting from the goal keeps
+    # it held up; starting from the position would let it sag first.
+    start = {j: goal[j] if abs(goal[j] - pos[j]) <= GOAL_NEAR else pos[j] for j in targets}
+    steps = max(1, int(duration * 50))
+    over = 0
+    for i in range(1, steps + 1):
+        a = _ease(i / steps)
+        if not _send_step({j: start[j] + (targets[j] - start[j]) * a for j in targets}):
+            break
+        time.sleep(1.0 / 50.0)
+        if stop_load_pct is not None:
             with robot_lock:
-                # Checked under the lock: a contact stop writes its own goal, which a
-                # late step must not overwrite.
-                if move_state["stop"]:
-                    break
-                robot.send_action(action)
-            time.sleep(1.0 / 50.0)
+                load = abs(robot.bus.sync_read("present_load", ["gripper"], normalize=False)["gripper"]) / 10.0
+            over = over + 1 if load >= stop_load_pct else 0
+            if over >= LOAD_STOP_READS:
+                move_state["load_stop_pct"] = load
+                break
+
+
+def _follow_path(points, duration, max_speed):
+    energize()
+    limits = get_limits()
+    joints = list(points[0])
+    follow(
+        JointPath(points, duration, max_speed),
+        _goals_and_positions(joints)[0],
+        lambda: _goals_and_positions(joints)[1],
+        lambda goals: _send_step({j: collision_clamp(j, clamp(j, v, limits)) for j, v in goals.items()}),
+    )
+
+
+def _run_motion(motion, args):
+    try:
+        motion(*args)
     except Exception as e:  # noqa: BLE001
         move_state["error"] = f"{type(e).__name__}: {e}"
         sync_guard()  # a caller that sees the move end must also see why
@@ -560,8 +617,14 @@ def _move(targets, duration):
         move_state.update({"running": False, "targets": {}})
 
 
-def start_move(targets, duration):
+def _start_motion(targets, motion, *args):
     global move_thread
+    move_state.update({"running": True, "stop": False, "targets": targets, "error": None, "load_stop_pct": None})
+    move_thread = threading.Thread(target=_run_motion, args=(motion, args), daemon=True)
+    move_thread.start()
+
+
+def start_move(targets, duration, stop_load_pct=None):
     if move_state["running"]:
         return False
     limits = get_limits()
@@ -569,8 +632,19 @@ def start_move(targets, duration):
         return False
     targets = {j: v for j, v in targets.items() if j in limits and j not in safety["released"]}
     targets = {j: collision_clamp(j, clamp(j, v, limits)) for j, v in targets.items()}
-    move_thread = threading.Thread(target=_move, args=(targets, float(duration)), daemon=True)
-    move_thread.start()
+    _start_motion(targets, _move, targets, float(duration), stop_load_pct)
+    return True
+
+
+def start_path(points, duration, max_speed):
+    """Follow joint waypoints without stopping, holding the arm up on the way (smooth_motion)."""
+    limits = get_limits()
+    if move_state["running"] or limits is None:
+        return False
+    points = [{j: float(v) for j, v in p.items()} for p in points]
+    if any(j not in BODY or j not in limits or j in safety["released"] for p in points for j in p):
+        raise ValueError("a path may only use arm joints that have torque")
+    _start_motion(points[-1], _follow_path, points, float(duration), float(max_speed))
     return True
 
 
@@ -882,7 +956,6 @@ def body_joints():
 
 def _release_step(pose, duration):
     """One move of the release. Raises when it was cut short: the arm then keeps holding."""
-    move_state.pop("error", None)
     if not start_move(pose, duration):
         raise RuntimeError("not released: another move is running")
     move_thread.join()
@@ -2766,6 +2839,7 @@ VISION_STATE = {
     # The approved plan and the frame/VLM response it was made from.
     "plan_frame": None,
     "plan_live": False,
+    "plan_used": False,  # its pick has run, so its picture no longer shows where things are
     "plan_vlm": None,
     "plan_h_src": "",
     "last_instruction": "",
@@ -2971,6 +3045,7 @@ class Handler(BaseHTTPRequestHandler):
                     VISION_STATE.update({
                         "plan_frame": frame,
                         "plan_live": live,
+                        "plan_used": False,
                         "plan_vlm": vlm_res,
                         "plan_h_src": src,
                         "last_instruction": instruction,
@@ -3049,11 +3124,16 @@ class Handler(BaseHTTPRequestHandler):
                     if not dry_run and not VISION_STATE["plan_live"]:
                         self._send_json({"error": "plan was made from a synthetic frame (camera offline); re-plan with the live camera"}, 409)
                         return
+                    picks = any(s["tool"] == "pick" for s in compiled["steps"])
+                    if not dry_run and picks and VISION_STATE["plan_used"]:
+                        self._send_json({"error": "this plan has already run, so the object is somewhere else now; press Plan again"}, 409)
+                        return
                     instruction = VISION_STATE["last_instruction"]
                     plan_frame = VISION_STATE["plan_frame"]
                     plan_vlm = VISION_STATE["plan_vlm"]
                     h_src = VISION_STATE["plan_h_src"]
-                    VISION_STATE.update({"running": True, "error": None, "last_history": []})
+                    VISION_STATE.update({"running": True, "error": None, "last_history": [],
+                                         "plan_used": VISION_STATE["plan_used"] or not dry_run})
                     VISION_CANCEL.clear()
 
                 def _worker():
@@ -3099,7 +3179,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True})
                 return
             if self.path in (
-                "/api/go", "/api/jog", "/api/hold", "/api/relax", "/api/stop", "/api/home",
+                "/api/go", "/api/path", "/api/jog", "/api/hold", "/api/relax", "/api/stop", "/api/home",
                 "/api/replays/play", "/api/replays/random",
             ):
                 err = connect()
@@ -3181,7 +3261,17 @@ class Handler(BaseHTTPRequestHandler):
                 targets = data.get("targets") or {}
                 targets = {k: v for k, v in targets.items() if k in JOINTS}
                 duration = float(data.get("duration", 1.5))
-                if not start_move(targets, duration):
+                stop_load = data.get("stop_load_pct")
+                if stop_load is not None and set(targets) != {"gripper"}:
+                    self._send_json({"error": "stop_load_pct is for moving the gripper alone"}, 400)
+                    return
+                if not start_move(targets, duration, None if stop_load is None else float(stop_load)):
+                    self._send_json({"error": "move already running or no calibration"}, 409)
+                    return
+                self._send_json(get_state())
+                return
+            if self.path == "/api/path":
+                if not start_path(data["points"], data["duration"], data["max_speed_deg_s"]):
                     self._send_json({"error": "move already running or no calibration"}, 409)
                     return
                 self._send_json(get_state())

@@ -42,17 +42,14 @@ NEAR_LIMIT_DEG = 3.0
 # the ramp ends. Cap the ramp rate and let the servo settle onto the final goal
 # before reading the achieved pose back.
 MAX_JOINT_SPEED_DEG_S = 40.0
-# Largest sideways and downward correction for the measured tip error (see _descend).
-MAX_SAG_CORRECTION_MM = 15.0
-# Largest upward correction. The arm droops 5-18 mm on the way down and up to 33 mm when it
-# lifts at 250 mm reach; aiming too high is safe, too low presses on the table.
-MAX_SAG_LIFT_MM = 40.0
-# _descend pauses this far above the final target to measure the error in free air.
-PRE_CONTACT_MM = 8.0
-# _descend repeats its last move once when it ends further than this from the target height.
-HEIGHT_TOL_MM = 1.5
-# Height between the stops at which _descend re-measures the error on the way down.
-DESCEND_STEP_MM = 25.0
+# Straight-down paths: spacing of the waypoints, and the least time one way takes.
+PATH_STEP_MM = 5.0
+PATH_SECONDS = 2.0
+# Speed of the jaws (% of their range per second): opening, closing, and squeezing an
+# object. Opening at 90 already peaks at 48 % load.
+OPEN_SPEED_PCT_S = 50.0
+GRIP_SPEED_PCT_S = 40.0
+SQUEEZE_SPEED_PCT_S = 15.0
 # The elbow-centering step before a big shoulder_lift drop keeps the gripper this high.
 ELBOW_CENTER_MIN_Z_MM = 40.0
 # From a folded pose (shoulder_lift below this) the gripper is raised to this elbow/wrist
@@ -95,8 +92,6 @@ class ArmPrimitives:
         # Grasp of the object currently held (set by pick): its width and the jaws'
         # closing axis, which place keeps.
         self.held: dict | None = None
-        # Tip error (mm) that _descend and _ascend add to their targets.
-        self._corr = [0.0, 0.0, 0.0]
 
     def _get(self, path: str, timeout: float = 5.0) -> dict:
         resp = requests.get(f"{self.url}{path}", timeout=timeout)
@@ -226,20 +221,23 @@ class ArmPrimitives:
         return {"ok": not warnings, "deltas": deltas, "warnings": warnings}
 
     def _send_go(self, targets: dict[str, float], duration: float, wait: bool,
-                 settle_s: float = SETTLE_S) -> dict:
+                 stop_load_pct: float | None = None) -> dict:
         self._guard()
         if self.dry_run:
             self._sim_joints.update(targets)
             self._sim_torque = True
             return self._record("go", targets=dict(targets), duration=duration)
         duration = duration * float(self.dims["motion_duration_scale"])
-        res = self._post("/api/go", {"targets": targets, "duration": duration})
+        body = {"targets": targets, "duration": duration}
+        if stop_load_pct is not None:
+            body["stop_load_pct"] = stop_load_pct
+        res = self._post("/api/go", body)
         entry = self._record("go", targets=dict(targets), duration=duration)
         if wait:
             entry["peak_load_pct"] = self._wait_watching_load(timeout=max(10.0, duration + 10.0))
-            if settle_s > 0:
-                time.sleep(settle_s)
-            entry["status"] = self._check_achieved(self._get("/api/state"), targets)
+            if stop_load_pct is None:  # else it is meant to stop early
+                time.sleep(SETTLE_S)
+                entry["status"] = self._check_achieved(self._get("/api/state"), targets)
         return res
 
     def _loads(self) -> dict[str, float]:
@@ -286,6 +284,8 @@ class ArmPrimitives:
                 self._record("load_stop", blocked=contact["blocked"], events=contact.get("events"), peaks=peaks)
                 raise MotionAborted(f"stopped and backed off {contact['blocked']}")
             if not st.get("moving") and not (st.get("replay") or {}).get("running"):
+                if st.get("move_error"):
+                    raise MotionAborted(st["move_error"])
                 return peaks
             time.sleep(0.1)
         raise TimeoutError(f"arm did not become idle within {timeout:.1f}s")
@@ -423,7 +423,8 @@ class ArmPrimitives:
     def open_gripper(self, value: float | None = None, duration: float = 0.5) -> dict:
         if value is None:
             value = float(self.dims["gripper_open"])
-        return self.move_joints({"gripper": value}, duration=duration, wait=True)
+        travel = abs(value - self.live_joints().get("gripper", value))
+        return self.move_joints({"gripper": value}, duration=max(duration, travel / OPEN_SPEED_PCT_S), wait=True)
 
     def close_gripper(self, value: float | None = None, duration: float = 0.7) -> dict:
         if value is None:
@@ -441,11 +442,12 @@ class ArmPrimitives:
             return None
 
     def close_gripper_force_limited(self, threshold_pct: float | None = None, close_val: float | None = None) -> dict:
-        """Close in small steps until the gripper load reaches `threshold_pct`.
+        """Close in one motion until the gripper load reaches `threshold_pct`.
 
-        The goal never runs far ahead of the jaws, so the grip settles near the
-        threshold instead of stalling the servo. `holding` is judged by the settled
-        load alone (`gripper_hold_load_pct`): jaws that meet empty read only friction.
+        A stiff object stops the jaws on the way. The soft fins bend around others and
+        meet with little load, so once closed the settled load tells whether anything is
+        held (`gripper_hold_load_pct`; jaws that meet empty read only friction). If so
+        they squeeze on until the threshold; empty jaws are not pressed together.
         """
         threshold = float(self.dims["gripper_load_threshold_pct"]) if threshold_pct is None else float(threshold_pct)
         if close_val is None:
@@ -456,21 +458,21 @@ class ArmPrimitives:
                          holding=True)
             return {"gripper_pos": close_val, "load_pct": 0.0, "holding": True}
 
-        step = float(self.dims["gripper_close_step_pct"])
-        goal = self.live_joints()["gripper"]
-        trace: list[tuple[float, float | None]] = []
-        while goal > close_val:
-            goal = max(close_val, goal - step)
-            self._send_go({"gripper": round(goal, 2)}, duration=0.06, wait=True, settle_s=0.05)
-            load = self.gripper_load_pct()
-            trace.append((round(goal, 1), load))
-            if load is not None and load >= threshold:
-                break
+        travel = max(0.0, self.live_joints()["gripper"] - close_val)
+        self._send_go({"gripper": close_val}, duration=travel / GRIP_SPEED_PCT_S, wait=True, stop_load_pct=threshold)
+        stopped_at = self._get("/api/state").get("load_stop_pct")
         holding, load = self.is_holding()
-        live_pos = self.live_joints().get("gripper", goal)
-        self._record("close_force_limited", threshold_pct=threshold, load_pct=load, gripper_pos=round(goal, 2),
-                     live_pos=round(live_pos, 2), holding=holding, trace=trace)
-        return {"gripper_pos": round(goal, 2), "load_pct": load, "holding": holding}
+        closed_load = load
+        if holding and stopped_at is None:
+            end = self.limits["gripper"][0]
+            self._send_go({"gripper": end}, duration=(close_val - end) / SQUEEZE_SPEED_PCT_S, wait=True,
+                          stop_load_pct=threshold)
+            stopped_at = self._get("/api/state").get("load_stop_pct")
+            holding, load = self.is_holding()
+        live_pos = round(self.live_joints()["gripper"], 2)
+        self._record("close_force_limited", threshold_pct=threshold, stopped_at_pct=stopped_at,
+                     closed_load_pct=closed_load, load_pct=load, gripper_pos=live_pos, holding=holding)
+        return {"gripper_pos": live_pos, "load_pct": load, "holding": holding}
 
     def is_holding(self) -> tuple[bool, float]:
         """Whether the settled gripper load says something is between the jaws."""
@@ -524,81 +526,68 @@ class ArmPrimitives:
                                     limits=self.limits, signs=self.signs, dims=self.dims)
         self._record("pick", x=x, y=y, z_grasp=z_grasp, z_tip=z_tip, z_hover=z_hover, pitch_deg=pitch_deg,
                      width_mm=round(width_mm, 1), open_val=open_val, **g)
-        sol_hover = self.hover(tx, ty, z=z_hover, pitch_deg=pitch_deg, roll_deg=roll, gripper=open_val, duration=1.5)
-        sol_grasp = self._descend(tx, ty, z_hover, z_tip, pitch_deg, roll, gripper=open_val)
+        path = self._vertical_path(tx, ty, z_hover, z_tip, pitch_deg, roll)
+        self._go_above(path, gripper=open_val)
+        self._descend(path)
         holding = self.close_gripper_force_limited(close_val=close_val)["holding"]
-        self._ascend(tx, ty, z_tip, z_hover, pitch_deg, roll)
+        self._follow(path[::-1])
         if holding and not self.dry_run:
             # The object can slip out during the lift; the load drops when it does.
             holding, load = self.is_holding()
             self._record("hold_check", holding=holding, load_pct=load)
         self.held = {"width_mm": width_mm, "closing_deg": g["closing_deg"]} if holding else None
-        return {"hover": sol_hover, "grasp": sol_grasp, "holding": holding, "grasp_plan": g}
+        return {"holding": holding, "grasp_plan": g}
 
-    def _descend(self, tx: float, ty: float, z_hover: float, z_tip: float, pitch_deg: float,
-                 roll: float, gripper: float | None = None) -> dict:
-        """Descend from the hover to z_tip, correcting the servos' steady-state error.
+    def _vertical_path(self, tx: float, ty: float, z_top: float, z_low: float, pitch_deg: float,
+                       roll: float) -> list[dict[str, float]]:
+        """Joint waypoints straight down from z_top to z_low (follow it reversed to go up).
 
-        At long reach the arm settles up to ~15 mm short of its commanded tip position
-        (gravity against the shoulder/elbow position loops): sideways that is more than
-        the clearance between a fin and the object, and downwards it drives the fingers,
-        or a held object, into the table. So the tip error is measured from the live
-        joints at the hover, where the arm already is, then at stops every
-        DESCEND_STEP_MM and twice PRE_CONTACT_MM above the target. Each move carries the
-        latest correction, capped at MAX_SAG_LIFT_MM upwards and MAX_SAG_CORRECTION_MM
-        otherwise. If the upward cap is reached just above the target, the arm droops more
-        than can be corrected: it lifts again and MotionAborted is raised rather than going
-        down too low. A last check at the bottom repeats the move once when the height is
-        still off, so that a held object is set down rather than dropped.
+        The steepest reachable pitch grows towards the table, so it is blended from the
+        one at the top to the one at the bottom instead of jumping on the way.
         """
-        pre_z = z_tip + PRE_CONTACT_MM
-        steps = max(1, math.ceil((z_hover - pre_z) / DESCEND_STEP_MM))
-        levels = [z_hover + (pre_z - z_hover) * i / steps for i in range(1, steps + 1)]
-        self._corr = [0.0, 0.0, 0.0]
-        self._measure_error(tx, ty, z_hover)
-        for z in [*levels, pre_z]:
-            self._corrected_move(tx, ty, z, pitch_deg, roll, gripper)
-        self._record("sag_correction", mm=[round(c, 2) for c in self._corr])
-        if self._corr[2] >= MAX_SAG_LIFT_MM:
-            self._ascend(tx, ty, z_tip, z_hover, pitch_deg, roll)
-            raise MotionAborted(f"the arm droops more than the {MAX_SAG_LIFT_MM:.0f} mm that can be corrected; "
-                                "lifted again instead of going down")
-        for _ in range(2):
-            sol, off = self._corrected_move(tx, ty, z_tip, pitch_deg, roll, gripper)
-            if self.dry_run or abs(off) <= HEIGHT_TOL_MM:
-                break
-        return sol
+        def solve(z: float, pitch: float, relax: bool) -> dict:
+            return inverse_kinematics(tx, ty, z, pitch_deg=pitch, roll_deg=roll, allow_pitch_relax=relax,
+                                      limits=self.limits, signs=self.signs, dims=self.dims)
 
-    def _ascend(self, tx: float, ty: float, z_tip: float, z_hover: float, pitch_deg: float, roll: float) -> dict:
-        """Lift straight up from where _descend ended, still correcting the error.
+        top, low = solve(z_top, pitch_deg, True), solve(z_low, pitch_deg, True)
+        steps = max(1, math.ceil((z_top - z_low) / PATH_STEP_MM))
+        between = []
+        for i in range(1, steps):
+            f = i / steps
+            pitch = top["pitch_used_deg"] + (low["pitch_used_deg"] - top["pitch_used_deg"]) * f
+            between.append(solve(z_top + (z_low - z_top) * f, pitch, False)["targets"])
+        return [dict(top["targets"]), *between, dict(low["targets"])]
 
-        One move to the hover tilts the gripper and drifts sideways by several mm on the
-        way, and the droop reverses as the lift starts: the open fins then knock the
-        object that was just set down.
-        """
-        first = min(z_hover, z_tip + PRE_CONTACT_MM)
-        steps = max(1, math.ceil((z_hover - first) / DESCEND_STEP_MM))
-        for i in range(steps + 1):
-            sol, _ = self._corrected_move(tx, ty, first + (z_hover - first) * i / steps, pitch_deg, roll, None)
-        return sol
+    def _go_above(self, path: list[dict[str, float]], gripper: float | None = None) -> None:
+        """Move to the top of a vertical path."""
+        targets = dict(path[0]) if gripper is None else {**path[0], "gripper": float(gripper)}
+        self._unfold(targets)
+        self.move_joints(targets, duration=1.5)
 
-    def _corrected_move(self, tx: float, ty: float, z: float, pitch_deg: float, roll: float,
-                        gripper: float | None) -> tuple[dict, float]:
-        """Move the tip to (tx, ty, z) with the current correction, then update it."""
-        cx, cy, cz = self._corr
-        sol = self.move_ee(tx + cx, ty + cy, z + cz, pitch_deg=pitch_deg, roll_deg=roll,
-                           gripper=gripper, duration=0.8)
-        return sol, self._measure_error(tx, ty, z)
+    def _descend(self, path: list[dict[str, float]]) -> None:
+        """Follow a vertical path down; lift again when the arm cannot be held up."""
+        try:
+            self._follow(path)
+        except MotionAborted as exc:
+            if str(exc).startswith("DroopError"):
+                self.move_joints(path[0])
+            raise
 
-    def _measure_error(self, tx: float, ty: float, z: float) -> float:
-        """Add the live tip error to the correction; return the height error (mm)."""
+    def _follow(self, path: list[dict[str, float]]) -> None:
+        """Follow joint waypoints in one motion; the console corrects droop on the way."""
+        self._guard()
         if self.dry_run:
-            return 0.0  # nothing moves, so the live pose says nothing about this target
-        fk = self.current_pose_mm()
-        caps = (MAX_SAG_CORRECTION_MM, MAX_SAG_CORRECTION_MM, MAX_SAG_LIFT_MM)
-        self._corr = [max(-MAX_SAG_CORRECTION_MM, min(cap, k + c - a))
-                      for cap, k, c, a in zip(caps, self._corr, (tx, ty, z), (fk["x"], fk["y"], fk["z"]))]
-        return fk["z"] - z
+            self._sim_joints.update(path[-1])
+            self._record("path", points=len(path), to=dict(path[-1]))
+            return
+        scale = float(self.dims["motion_duration_scale"])
+        self._post("/api/path", {"points": path, "duration": PATH_SECONDS * scale,
+                                 "max_speed_deg_s": MAX_JOINT_SPEED_DEG_S / scale})
+        entry = self._record("path", points=len(path), to=dict(path[-1]))
+        entry["peak_load_pct"] = self._wait_watching_load(timeout=20.0 * max(1.0, scale))
+        want = forward_kinematics(path[-1], signs=self.signs, dims=self.dims)
+        got = self.current_pose_mm()
+        entry["error_mm"] = [round(got[k] - want[k], 1) for k in ("x", "y", "z")]
 
     def place(
         self,
@@ -633,8 +622,9 @@ class ArmPrimitives:
         z_tip = tip_z_for_fingertip(tx, ty, z_drop, pitch_deg, roll, held,
                                     limits=self.limits, signs=self.signs, dims=self.dims)
         self._record("place", x=x, y=y, z_drop=z_drop, z_tip=z_tip, z_hover=z_hover, pitch_deg=pitch_deg, **g)
-        sol_hover = self.hover(tx, ty, z=z_hover, pitch_deg=pitch_deg, roll_deg=roll, duration=1.5)
-        sol_drop = self._descend(tx, ty, z_hover, z_tip, pitch_deg, roll)
+        path = self._vertical_path(tx, ty, z_hover, z_tip, pitch_deg, roll)
+        self._go_above(path)
+        self._descend(path)
         if open_val is None:
             # Open past the holding position, and at least far enough that the fins,
             # whose gripping faces splay ~10 mm outward toward their roots, clear the
@@ -646,8 +636,8 @@ class ArmPrimitives:
             open_val = min(float(self.dims["gripper_open"]), open_val)
         self.open_gripper(value=open_val, duration=1.0)
         self.held = None
-        self._ascend(tx, ty, z_tip, z_hover, pitch_deg, roll)
-        return {"hover": sol_hover, "drop": sol_drop, "grasp_plan": g}
+        self._follow(path[::-1])
+        return {"grasp_plan": g}
 
     def home(self, duration: float = 2.0, keep_gripper: bool = False) -> dict:
         """Move to the Home preset from config/arm.json and wait until idle.
