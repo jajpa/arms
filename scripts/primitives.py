@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import threading
 import time
@@ -45,6 +46,8 @@ MAX_JOINT_SPEED_DEG_S = 40.0
 MAX_SAG_CORRECTION_MM = 15.0
 # _descend pauses this far above the final target to measure the error in free air.
 PRE_CONTACT_MM = 8.0
+# Height between the stops at which _descend re-measures the error on the way down.
+DESCEND_STEP_MM = 25.0
 # The elbow-centering step before a big shoulder_lift drop keeps the gripper this high.
 ELBOW_CENTER_MIN_Z_MM = 40.0
 # Gripper height kept at Home while an object is held (see home()).
@@ -509,22 +512,29 @@ class ArmPrimitives:
                  roll: float, gripper: float | None = None) -> dict:
         """Descend from the hover to z_tip, correcting the servos' steady-state error.
 
-        At long reach the arm settles up to ~10 mm below its commanded tip height
-        (gravity against the shoulder/elbow position loops), so an uncorrected
-        descent drives the fingers, or a held object, into the table. The arm first
-        stops PRE_CONTACT_MM above the target, in free air and in nearly the final
-        pose, measures the tip error there from the live joints, and adds it
-        (capped at MAX_SAG_CORRECTION_MM per axis) to the final target.
+        At long reach the arm settles up to ~15 mm short of its commanded tip position
+        (gravity against the shoulder/elbow position loops): sideways that is more than
+        the clearance between a fin and the object, and downwards it drives the fingers,
+        or a held object, into the table. So the tip error is measured from the live
+        joints at the hover, where the arm already is, then at stops every
+        DESCEND_STEP_MM and twice PRE_CONTACT_MM above the target. Each move carries the
+        latest correction, capped at MAX_SAG_CORRECTION_MM per axis.
         """
-        del z_hover
         pre_z = z_tip + PRE_CONTACT_MM
+        steps = max(1, math.ceil((z_hover - pre_z) / DESCEND_STEP_MM))
+        levels = [z_hover + (pre_z - z_hover) * i / steps for i in range(1, steps + 1)]
         corr = [0.0, 0.0, 0.0]
-        for _ in range(2):  # the error depends on the pose, so re-measure once corrected
-            self.move_ee(tx + corr[0], ty + corr[1], pre_z + corr[2], pitch_deg=pitch_deg,
-                         roll_deg=roll, gripper=gripper, duration=0.8)
+
+        def measure(z: float) -> None:
             fk = self.current_pose_mm()
-            corr = [max(-MAX_SAG_CORRECTION_MM, min(MAX_SAG_CORRECTION_MM, k + c - a))
-                    for k, c, a in zip(corr, (tx, ty, pre_z), (fk["x"], fk["y"], fk["z"]))]
+            corr[:] = [max(-MAX_SAG_CORRECTION_MM, min(MAX_SAG_CORRECTION_MM, k + c - a))
+                       for k, c, a in zip(corr, (tx, ty, z), (fk["x"], fk["y"], fk["z"]))]
+
+        measure(z_hover)
+        for z in [*levels, pre_z]:
+            self.move_ee(tx + corr[0], ty + corr[1], z + corr[2], pitch_deg=pitch_deg,
+                         roll_deg=roll, gripper=gripper, duration=0.8)
+            measure(z)
         self._record("sag_correction", mm=[round(c, 2) for c in corr])
         return self.move_ee(tx + corr[0], ty + corr[1], z_tip + corr[2], pitch_deg=pitch_deg,
                             roll_deg=roll, gripper=gripper, duration=0.8)
