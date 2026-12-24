@@ -3,31 +3,30 @@
     "arm_id": "follower",
     "calibration_dir": "config/calibration",
     "kinematics": {
-        "base_offset_mm": [-68.0, -29.0, 0.0],
+        "base_offset_mm": [-91.7, -8.1, 0.0],
+        "joint_zero_deg": {"shoulder_pan": 0.5, "shoulder_lift": 1.5, "elbow_flex": -0.3},
         "z_floor_mm": -5.0,
         "grasp_z_mm": 2.0,
         "drop_z_mm": 8.0,
         "hover_z_mm": 80.0,
-        "grasp_pitch_deg": -97.0,
+        "grasp_pitch_deg": -90.0,
         "gripper_open": 92.0,
-        "gripper_close": 0.0,
+        "gripper_close": 7.0,
         "gripper_max_span_mm": 50.0,
         "wrist_roll_deg": 0.0,
         "gripper_load_threshold_pct": 20.0,
-        "gripper_loosen_step_pct": 0.1,
-        "gripper_regrasp_reverse_pct": 1.0,
-        "gripper_zero_load_pct": 1.0,
-        "gripper_empty_max_pct": 3.0,
+        "gripper_close_step_pct": 2.0,
+        "gripper_hold_load_pct": 12.0,
         "gripper_release_pct": 20.0,
         "place_tolerance_mm": 25.0,
         "observe_pose": {
-            "shoulder_pan": -0.31,
-            "shoulder_lift": -103.69,
-            "elbow_flex": 50.0,
+            "shoulder_pan": 0.0,
+            "shoulder_lift": -95.5,
+            "elbow_flex": 43.1,
             "wrist_flex": 96.0,
             "wrist_roll": 0.09
         },
-        "motion_duration_scale": 1.0
+        "motion_duration_scale": 2.0
     },
     "signs": {
         "shoulder_pan": 1,
@@ -37,10 +36,6 @@
         "wrist_roll": 1
     },
     "safety": {
-        "overload_pct": 80.0,
-        "overload_seconds": 10.0,
-        "overload_status_min_load_pct": 50.0,
-        "interval": 0.5,
         "collision": {
             "enabled": false,
             "load_pct": 35.0,
@@ -52,10 +47,13 @@
             "gripper": false
         }
     },
+    "rest_pose": {
+        "shoulder_lift": -95.5, "elbow_flex": 88.7, "wrist_flex": 54.0
+    },
     "presets": {
         "Home": {
-            "shoulder_pan": -0.31, "shoulder_lift": -103.69, "elbow_flex": 96.7,
-            "wrist_flex": 58.55, "wrist_roll": 0.09, "gripper": 0.85
+            "shoulder_pan": 0.0, "shoulder_lift": -95.5, "elbow_flex": 80.1,
+            "wrist_flex": 54.0, "wrist_roll": 0.09, "gripper": 7.0
         },
         "Extended": {
             "shoulder_pan": 0, "shoulder_lift": 25, "elbow_flex": -55,
@@ -74,8 +72,8 @@
             "wrist_flex": 40, "wrist_roll": 60, "gripper": 100
         },
         "Inspect": {
-            "shoulder_pan": 0, "shoulder_lift": 0, "elbow_flex": 30,
-            "wrist_flex": 60, "wrist_roll": 90, "gripper": 50
+            "shoulder_pan": 0, "shoulder_lift": -21.5, "elbow_flex": 23.1,
+            "wrist_flex": 87, "wrist_roll": 90, "gripper": 50
         },
         "Gripper Open": {
             "shoulder_pan": 0, "shoulder_lift": 0, "elbow_flex": 0,

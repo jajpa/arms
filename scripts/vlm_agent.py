@@ -833,11 +833,10 @@ def run_regrasp(
         long_axis_deg=geom["long_axis_deg"],
     )
 
-    # 3. Replan the grasp from the measured boundaries. The IK tip is the fixed
-    #    jaw's inner face, so the tip goes beside the object, not on its centre.
-    #    An elongated object is gripped across its short axis (wrist rolled to
-    #    it); a roundish one keeps the configured roll and is treated as wide as
-    #    its longest side.
+    # 3. Replan the grasp from the measured boundaries. The TCP sits between the
+    #    parallel jaws, so it goes on the object's centre. An elongated object is
+    #    gripped across its short axis (wrist rolled to it); a roundish one keeps
+    #    the configured roll and is treated as wide as its longest side.
     cx, cy = geom["center_mm"]
     elongated = geom["length_mm"] >= ELONGATED_RATIO * geom["span_mm"]
     width = geom["span_mm"] if elongated else geom["length_mm"]
@@ -865,7 +864,10 @@ def monitor_step(arm: ArmPrimitives, step: dict, step_entries: list[dict]) -> di
     wrist_flex saturating its mechanical limit during a grasp.
     """
     warnings: list[str] = []
+    peaks: dict[str, float] = {}
     for e in step_entries:
+        for j, v in (e.get("peak_load_pct") or {}).items():
+            peaks[j] = max(peaks.get(j, 0.0), v)
         st = e.get("status") if isinstance(e.get("status"), dict) else None
         if st and isinstance(st.get("warnings"), list):
             warnings.extend(st["warnings"])
@@ -897,6 +899,7 @@ def monitor_step(arm: ArmPrimitives, step: dict, step_entries: list[dict]) -> di
         warnings=deduped,
         needs_adjustment=bool(deduped),
         suggestion=suggestion,
+        peak_load_pct=peaks,
         fk_mm=[fk["x"], fk["y"], fk["z"]],
         pitch_deg=fk["pitch_deg"],
     )
@@ -965,7 +968,7 @@ def execute_closed_loop(
                 _run_monitored(arm, recovery, cam)
             start = len(arm.history)
             _run_monitored(arm, cur_step, cam)
-            grips = [h for h in arm.history[start:] if h["action"] == "close_force_limited"]
+            grips = [h for h in arm.history[start:] if h["action"] in ("close_force_limited", "hold_check")]
             arm.observe()
             img_after = frame_provider()
             arm.home(keep_gripper=True)
@@ -974,7 +977,7 @@ def execute_closed_loop(
                               place_tolerance_mm=float(arm.dims["place_tolerance_mm"]))
             if tool == "pick" and grips and not grips[-1]["holding"]:
                 ver["status"] = "retry"
-                ver["reason"] = f"gripper closed empty (position {grips[-1].get('live_pos')}); {ver['reason']}"
+                ver["reason"] = f"gripper is empty (load {grips[-1]['load_pct']}%); {ver['reason']}"
             ver["step_index"] = idx
             ver["attempt"] = attempt
             verifications.append(ver)

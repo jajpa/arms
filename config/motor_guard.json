@@ -1,0 +1,14 @@
+{
+    "load_limit_pct": 50.0,
+    "load_seconds": 1.0,
+    "temperature_limit_c": 40.0,
+    "alarm_seconds": 10.0,
+    "motors": {
+        "shoulder_pan": 1,
+        "shoulder_lift": 2,
+        "elbow_flex": 3,
+        "wrist_flex": 4,
+        "wrist_roll": 5,
+        "gripper": 6
+    }
+}

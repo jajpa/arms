@@ -8,3 +8,4 @@ config/calibration/manual_limits.json
 .llama/
 .models/
 .vlm_logs/
+.motor_guard/

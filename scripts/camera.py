@@ -336,6 +336,16 @@ class CameraOffline(RuntimeError):
     """No live camera frame is available (only the synthetic fallback)."""
 
 
+OVERHEAD_CAMERA_LABEL = "PhoneCam"  # card_label phonecam gives v4l2loopback
+
+
+def _v4l2_name(path: str) -> str:
+    try:
+        return (Path("/sys/class/video4linux") / Path(path).name / "name").read_text().strip()
+    except OSError:
+        return ""
+
+
 class CameraService:
     """Thread-safe overhead camera service with automatic synthetic fallback.
 
@@ -364,7 +374,11 @@ class CameraService:
         if self.requested_device is not None:
             return [self.requested_device]
         paths = sorted(glob.glob("/dev/video*"), key=lambda p: (len(p), p))
-        return paths
+        # The homography belongs to the overhead PhoneCam (v4l2loopback). When it
+        # exists, never fall back to another webcam (e.g. a side-view USB camera):
+        # its frames would be read through the wrong calibration.
+        overhead = [p for p in paths if OVERHEAD_CAMERA_LABEL in _v4l2_name(p)]
+        return overhead or paths
 
     def _try_open(self) -> None:
         for dev in self._candidate_devices():
@@ -423,9 +437,17 @@ class CameraService:
             return self._synthetic.copy()
 
     def calibrate(self, world_corners_mm: dict | None = None, persist: bool = True) -> dict:
+        """Re-detect the mat markers. A saved `arm_registration` (3x3, mat mm -> the
+        arm's table frame, fitted from fingertip positions seen overhead) is kept and
+        composed in, so `homography` keeps mapping pixels to where the arm reaches."""
         frame = self.grab_frame(require_live=persist)
         res = detect_aruco_homography(frame, world_corners_mm=world_corners_mm)
         res["mode"] = self.mode
+        reg = (load_camera_config() or {}).get("arm_registration")
+        if reg is not None:
+            res["mat_homography"] = res["homography"]
+            res["homography"] = (np.asarray(reg, dtype=np.float64) @ np.asarray(res["homography"])).tolist()
+            res["arm_registration"] = reg
         if persist:
             save_camera_config(res)
         return res

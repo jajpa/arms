@@ -11,8 +11,10 @@ Leader-arm scripts are included but optional.
 ## Repository layout
 
 ```text
+motor_guard/                   # protection layer; the only code that opens the servo port
 config/
-  arm.json                     # port, arm id, safety limits, named poses
+  arm.json                     # port, arm id, contact guard, named poses
+  motor_guard.json             # load, stall and temperature limits
   calibration/
     follower.json              # per-joint homing offsets and ranges
 scripts/
@@ -43,6 +45,7 @@ cd arms
 uv venv --python 3.12
 uv pip install -r requirements.txt
 source .venv/bin/activate
+python -m motor_guard install    # route every motor access in this venv through the guard
 scripts/check-env.sh
 ```
 
@@ -58,10 +61,7 @@ membership, and the tracked calibration files.
 | `port` | Stable `/dev/serial/by-id/...` path to the servo adapter |
 | `arm_id` | Calibration file name, also the LeRobot robot id (`follower`) |
 | `calibration_dir` | Repository calibration directory (`config/calibration`) |
-| `signs` | Joint direction signs for the 3D view; flip a joint's sign if the model moves opposite to the real arm |
-| `safety.overload_pct` | Load threshold for the safety monitor (default 80 %) |
-| `safety.overload_seconds` | Continuous overload before release (default 10 s) |
-| `safety.interval` | Monitor sample interval (default 0.5 s) |
+| `signs` | Direction of each joint in the arm model used for reach and height checks |
 | `safety.collision` | Contact guard thresholds (see below); currently disabled in the repo config |
 | `presets` | Named poses: body degrees, gripper 0–100 |
 
@@ -242,23 +242,17 @@ Open **http://127.0.0.1:8765**.
   `Inspect`, `Gripper Open/Closed` from `config/arm.json`.
 - **Servo health**: per-joint temperature, voltage, load, current, speed,
   torque, moving, decoded status bits.
-- **Safety monitor**: if a joint stays at ≥ 80 % load (or a servo alarm) for
-  10 s, its torque is released and it is excluded from moves until
-  **Clear safety**.
+- **Motor guard**: shows when the [motor guard](#motor-guard) cut a joint's
+  torque, and why. **Clear safety** allows it again.
 - **Partial mode**: if a joint is missing, the five responders still work and the
   missing joint is shown offline. **Reconnect** rescans the bus.
-- **3D tab**: a three.js model of the arm. Drag the cyan target and a CCD
-  inverse-kinematics solver poses the five body joints; **Live follow** jogs the
-  real arm as you drag (slew-limited to ~45°/s), or press **Apply to arm** for a
-  smooth move. **Sync to arm** resets the model to the live pose. The cyan ball
-  sits at the gripper tip and is constrained to the arm's reachable shell; if
-  you drag it somewhere the arm cannot reach, it snaps back onto the gripper.
-  three.js is vendored locally under `scripts/vendor/three/`, so the 3D tab
-  needs no internet at runtime.
-- **Hold / Release**: energize or make all available joints limp.
+- **Hold / Release**: Hold energizes the arm where it is. Release goes Home, lowers
+  the gripper to the table (`rest_pose` in `config/arm.json`) and then turns the
+  torque off. If the arm cannot reach Home it keeps holding and says why.
 
-Only one process can hold the serial port. Stop the console before running the
-CLI, calibration, or teleoperation in another terminal.
+Only one app can drive the arm at a time. Stop the console before moving it with
+the CLI, calibration, or teleoperation in another terminal; reading
+(`scripts/follower_cli.py state`, `python -m motor_guard status`) works any time.
 
 `scripts/servo_webapp.py` is a separate single-motor bench dashboard (raw
 position, telemetry, step/repeat/sine/ramp tests). It also uses port 8765, so run
@@ -274,6 +268,10 @@ scripts/follower_cli.py relax
 scripts/follower_cli.py limits
 scripts/follower_cli.py              # interactive console
 ```
+
+The arm keeps holding after `move` and `home`. `relax` goes Home, lowers the
+gripper to the table and turns the torque off; quitting the interactive console
+does the same.
 
 Body joints are degrees around each joint's calibrated mid-range; the gripper
 is 0–100. Targets are clamped to `config/calibration/follower.json`.
@@ -334,32 +332,45 @@ Options: `--device /dev/input/eventN`, `--speed 35` (deg/s), `--deadzone 0.12`,
 | Right trigger | tap to toggle gripper open/closed (hold LB) |
 | LB (hold) | deadman — no motion is sent unless held |
 | A | home pose (LB + RB + A) |
-| B | move to Home, then release (hold LB) |
+| B | Home, lower the gripper, then release (hold LB) |
 | X | hold pose (hold LB) |
 | Back / Start | quit |
 
-Releasing the deadman stops commands and the arm holds its pose. Joints that the
-safety monitor has released are frozen at their live position and ignored by
+Releasing the deadman stops commands and the arm holds its pose. Joints whose
+torque the motor guard has cut are frozen at their live position and ignored by
 the controller until **Clear safety** in the web console.
 
-## Safety monitor
+## Motor guard
 
-Configured in `config/arm.json`:
+`motor_guard/` sits between the motors and every app: console, CLI, calibration,
+and the `lerobot-*` commands. A background process owns the serial port and
+reads every motor about ten times a second. Apps send commands to it and get
+readings back; it starts by itself with the first app and keeps watching after
+the app closes or crashes.
 
-```json
-"safety": { "overload_pct": 80.0, "overload_seconds": 10.0, "interval": 0.5 }
+| Situation | What the guard does |
+|---|---|
+| Load ≥ 50 % for 1 s (stall) | Torque off on that motor; the rest of the arm stops and holds |
+| Temperature above 40 °C | Torque off on that motor, until it has cooled |
+| Servo's own overheat / overcurrent alarm for 10 s | Torque off on that motor |
+| Load of a motor cannot be read | Refuses to drive it |
+| Guard is shut down | Torque off on every motor |
+
+A joint without torque is limp, so what it was carrying drops. The limits are in
+`config/motor_guard.json` and apply to every motor, gripper included. A motor
+stays off until it is cleared: find the cause first, then press **Clear safety**
+or run the command below.
+
+```bash
+python -m motor_guard status     # load, temperature and state of every motor
+python -m motor_guard clear      # allow motors whose torque was cut again
+python -m motor_guard off        # emergency: all torque off now; the arm drops
+python -m motor_guard stop       # end the guard, e.g. after changing its limits
+python -m motor_guard selftest   # check every rule on simulated motors
 ```
 
-Each sample reads `present_load`, `servo_status`, and `torque_enable` for every
-available joint. A joint is released when `|load| ≥ 80 %` or a temperature /
-current / overload alarm bit is set continuously for 10 s. The **gripper is
-permanently exempt** from overload release: holding an object is normal load,
-and making it limp would drop the object.
-
-Release means **torque off on that joint only**; other joints stay energized. The
-released joint is excluded from `Hold`, `Move all`, presets, and live sliders
-until **Clear safety** is pressed. The action is deliberately limp rather than a
-commanded home move: commanding a stalled joint can increase the load.
+Every intervention is recorded in `.motor_guard/server.log` with the readings of
+all motors at that moment.
 
 ### Contact guard
 
@@ -435,8 +446,9 @@ Local timestamped backups under `.calibration/` are ignored by git.
   LEDs, both jumpers on B, reseat the 3-pin cables, power-cycle the 12 V supply,
   replug USB. Test a known-good motor alone to separate a dead servo from a dead
   adapter/cable.
-- **Hot or overloaded joint**: the safety monitor releases it after 10 s. Let it
-  cool, find the mechanical cause, then **Clear safety** and re-energize.
+- **Joint suddenly limp**: the motor guard stepped in;
+  `python -m motor_guard status` says why. Let it cool, find the mechanical
+  cause, then **Clear safety** and re-energize.
 - **Wrist range looks short**: this arm records a real mechanical range for
   `wrist_roll`; use `scripts/recalibrate_joint.py --joint wrist_roll` rather than
   the full calibration if you want to keep that behavior.
