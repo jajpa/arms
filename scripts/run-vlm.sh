@@ -14,7 +14,7 @@ fi
 MODEL_PATH="${VLM_MODEL:-$ROOT/.models/qwen3-vl-8b/Qwen3-VL-8B-Instruct-Q6_K.gguf}"
 MMPROJ_PATH="${VLM_MMPROJ:-$ROOT/.models/qwen3-vl-8b/mmproj-BF16.gguf}"
 HOST="${VLM_HOST:-127.0.0.1}"
-PORT="${VLM_PORT:-8080}"
+PORT="${VLM_PORT:-8081}"
 DEVICE="${VLM_DEVICE:-Vulkan0}"
 CTX="${VLM_CTX:-4096}"
 

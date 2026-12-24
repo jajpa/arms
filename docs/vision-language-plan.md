@@ -128,7 +128,7 @@ Use **`Qwen3-VL-8B-Instruct` at `Q6_K`** paired with an **unquantized `BF16` (or
 ### Phase 0.5: Local VLM Smoke Test (No Arm Connected)
 - **Deliverables:**
   - Set up `llama-server` (`llama.cpp` built with Vulkan) and download `Qwen3-VL-8B-Instruct` (`Q6_K`) + `mmproj` (`BF16`).
-  - Add a small CLI test script (`scripts/test_vlm.py`) that sends a 720p desk image to `http://127.0.0.1:8080/v1/chat/completions` and requests strict JSON bounding boxes / `[x, y]` points for named objects.
+  - Add a small CLI test script (`scripts/test_vlm.py`) that sends a 720p desk image to `http://127.0.0.1:8081/v1/chat/completions` and requests strict JSON bounding boxes / `[x, y]` points for named objects.
 - **Test loop:**
   - Run against 5–10 desk photos with varied objects.
   - Verify GPU offload (Vulkan active), VRAM ≤ 10.5 GB, latency ~1–3 s, valid JSON parsing, and visually inspect plotted bounding boxes/points on the saved debug images.
