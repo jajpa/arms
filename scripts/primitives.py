@@ -46,6 +46,8 @@ MAX_JOINT_SPEED_DEG_S = 40.0
 MAX_SAG_CORRECTION_MM = 15.0
 # _descend pauses this far above the final target to measure the error in free air.
 PRE_CONTACT_MM = 8.0
+# _descend repeats its last move once when it ends further than this from the target height.
+HEIGHT_TOL_MM = 1.5
 # Height between the stops at which _descend re-measures the error on the way down.
 DESCEND_STEP_MM = 25.0
 # The elbow-centering step before a big shoulder_lift drop keeps the gripper this high.
@@ -88,6 +90,8 @@ class ArmPrimitives:
         # Grasp of the object currently held (set by pick): its width and the jaws'
         # closing axis, which place keeps.
         self.held: dict | None = None
+        # Tip error (mm) that _descend and _ascend add to their targets.
+        self._corr = [0.0, 0.0, 0.0]
 
     def _get(self, path: str, timeout: float = 5.0) -> dict:
         resp = requests.get(f"{self.url}{path}", timeout=timeout)
@@ -518,7 +522,7 @@ class ArmPrimitives:
         sol_hover = self.hover(tx, ty, z=z_hover, pitch_deg=pitch_deg, roll_deg=roll, gripper=open_val, duration=1.5)
         sol_grasp = self._descend(tx, ty, z_hover, z_tip, pitch_deg, roll, gripper=open_val)
         holding = self.close_gripper_force_limited(close_val=close_val)["holding"]
-        self.hover(tx, ty, z=z_hover, pitch_deg=pitch_deg, roll_deg=roll, duration=1.0)
+        self._ascend(tx, ty, z_tip, z_hover, pitch_deg, roll)
         if holding and not self.dry_run:
             # The object can slip out during the lift; the load drops when it does.
             holding, load = self.is_holding()
@@ -536,26 +540,51 @@ class ArmPrimitives:
         or a held object, into the table. So the tip error is measured from the live
         joints at the hover, where the arm already is, then at stops every
         DESCEND_STEP_MM and twice PRE_CONTACT_MM above the target. Each move carries the
-        latest correction, capped at MAX_SAG_CORRECTION_MM per axis.
+        latest correction, capped at MAX_SAG_CORRECTION_MM per axis. A last check at the
+        bottom repeats the move once when the height is still off, so that a held object
+        is set down rather than dropped.
         """
         pre_z = z_tip + PRE_CONTACT_MM
         steps = max(1, math.ceil((z_hover - pre_z) / DESCEND_STEP_MM))
         levels = [z_hover + (pre_z - z_hover) * i / steps for i in range(1, steps + 1)]
-        corr = [0.0, 0.0, 0.0]
-
-        def measure(z: float) -> None:
-            fk = self.current_pose_mm()
-            corr[:] = [max(-MAX_SAG_CORRECTION_MM, min(MAX_SAG_CORRECTION_MM, k + c - a))
-                       for k, c, a in zip(corr, (tx, ty, z), (fk["x"], fk["y"], fk["z"]))]
-
-        measure(z_hover)
+        self._corr = [0.0, 0.0, 0.0]
+        self._measure_error(tx, ty, z_hover)
         for z in [*levels, pre_z]:
-            self.move_ee(tx + corr[0], ty + corr[1], z + corr[2], pitch_deg=pitch_deg,
-                         roll_deg=roll, gripper=gripper, duration=0.8)
-            measure(z)
-        self._record("sag_correction", mm=[round(c, 2) for c in corr])
-        return self.move_ee(tx + corr[0], ty + corr[1], z_tip + corr[2], pitch_deg=pitch_deg,
-                            roll_deg=roll, gripper=gripper, duration=0.8)
+            self._corrected_move(tx, ty, z, pitch_deg, roll, gripper)
+        self._record("sag_correction", mm=[round(c, 2) for c in self._corr])
+        for _ in range(2):
+            sol, off = self._corrected_move(tx, ty, z_tip, pitch_deg, roll, gripper)
+            if self.dry_run or abs(off) <= HEIGHT_TOL_MM:
+                break
+        return sol
+
+    def _ascend(self, tx: float, ty: float, z_tip: float, z_hover: float, pitch_deg: float, roll: float) -> dict:
+        """Lift straight up from where _descend ended, still correcting the error.
+
+        One move to the hover tilts the gripper and drifts sideways by several mm on the
+        way, and the droop reverses as the lift starts: the open fins then knock the
+        object that was just set down.
+        """
+        first = min(z_hover, z_tip + PRE_CONTACT_MM)
+        steps = max(1, math.ceil((z_hover - first) / DESCEND_STEP_MM))
+        for i in range(steps + 1):
+            sol, _ = self._corrected_move(tx, ty, first + (z_hover - first) * i / steps, pitch_deg, roll, None)
+        return sol
+
+    def _corrected_move(self, tx: float, ty: float, z: float, pitch_deg: float, roll: float,
+                        gripper: float | None) -> tuple[dict, float]:
+        """Move the tip to (tx, ty, z) with the current correction, then update it."""
+        cx, cy, cz = self._corr
+        sol = self.move_ee(tx + cx, ty + cy, z + cz, pitch_deg=pitch_deg, roll_deg=roll,
+                           gripper=gripper, duration=0.8)
+        return sol, self._measure_error(tx, ty, z)
+
+    def _measure_error(self, tx: float, ty: float, z: float) -> float:
+        """Add the live tip error to the correction; return the height error (mm)."""
+        fk = self.current_pose_mm()
+        self._corr = [max(-MAX_SAG_CORRECTION_MM, min(MAX_SAG_CORRECTION_MM, k + c - a))
+                      for k, c, a in zip(self._corr, (tx, ty, z), (fk["x"], fk["y"], fk["z"]))]
+        return fk["z"] - z
 
     def place(
         self,
@@ -603,7 +632,7 @@ class ArmPrimitives:
             open_val = min(float(self.dims["gripper_open"]), open_val)
         self.open_gripper(value=open_val, duration=1.0)
         self.held = None
-        self.hover(tx, ty, z=z_hover, pitch_deg=pitch_deg, roll_deg=roll, duration=1.0)
+        self._ascend(tx, ty, z_tip, z_hover, pitch_deg, roll)
         return {"hover": sol_hover, "drop": sol_drop, "grasp_plan": g}
 
     def home(self, duration: float = 2.0, keep_gripper: bool = False) -> dict:

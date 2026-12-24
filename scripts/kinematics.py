@@ -40,7 +40,7 @@ DEFAULT_DIMS = {
     # Heights of the LOWEST FINGERTIP (not the IK tip) above the table when
     # grasping and when releasing at place (tip_z_for_fingertip).
     "grasp_z_mm": 2.0,
-    "drop_z_mm": 5.0,
+    "drop_z_mm": 3.0,
     "hover_z_mm": 105.0,
     "grasp_pitch_deg": -97.0,
     "gripper_open": 92.0,

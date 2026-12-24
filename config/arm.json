@@ -7,7 +7,7 @@
         "joint_zero_deg": {"shoulder_pan": 0.5, "shoulder_lift": 1.5, "elbow_flex": -0.3},
         "z_floor_mm": -5.0,
         "grasp_z_mm": 2.0,
-        "drop_z_mm": 8.0,
+        "drop_z_mm": 3.0,
         "hover_z_mm": 105.0,
         "grasp_pitch_deg": -90.0,
         "gripper_open": 92.0,
