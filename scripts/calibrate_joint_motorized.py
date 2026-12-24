@@ -62,6 +62,9 @@ class Params:
     backoff: int = 30
     max_travel: int = 4300
     timeout: float = 90.0
+    trace: bool = False
+    # Load above the free-travel baseline that marks first contact with the stop.
+    contact_delta: float = 3.0
 
 
 class Probe:
@@ -83,6 +86,7 @@ class Probe:
         reversal = 0
         traveled = 0
         baseline = None
+        contact = None
         peak = 0.0
         reason = "timeout"
         t0 = time.monotonic()
@@ -100,6 +104,10 @@ class Probe:
             traveled += moved
             peak = max(peak, load)
             last = pos
+            if p.trace:
+                print(f"    goal {goal:4d} pos {pos:4d} load {load:4.1f}%", flush=True)
+            if contact is None and baseline is not None and load >= baseline + p.contact_delta:
+                contact = pos
 
             if status & ALARM_BITS:
                 reason = "alarm"
@@ -120,7 +128,11 @@ class Probe:
             else:
                 reversal = 0
 
-            if moved <= p.stall_eps:
+            if traveled < p.backoff:
+                # Still breaking static friction, not at a stop. A joint that is blocked
+                # from the start ends at load_max instead.
+                pass
+            elif moved <= p.stall_eps:
                 still += 1
                 if still >= p.stall_samples:
                     threshold = max(p.load_pct, (baseline or 0.0) + p.load_delta)
@@ -144,6 +156,7 @@ class Probe:
         back_pos = int(self._read("Present_Position"))
         return {
             "end": end,
+            "contact": end if contact is None else contact,
             "backoff_pos": back_pos,
             "reason": reason,
             "load_pct": round(peak, 1),
@@ -155,14 +168,46 @@ class Probe:
 
     def move_to(self, target: int, direction: int, max_steps: int = 600) -> int:
         p = self.p
+        # Step the goal, not the present position: a goal only `step` ahead of a
+        # joint held by friction (e.g. jaws resting closed) never makes it move.
+        goal = int(self._read("Present_Position"))
         for _ in range(max_steps):
-            pos = int(self._read("Present_Position"))
-            if abs(shortest(target - pos)) <= p.step:
+            if abs(shortest(target - goal)) <= p.step:
                 break
-            self._write((pos + direction * p.step) % ENC)
+            goal = (goal + direction * p.step) % ENC
+            self._write(goal)
             time.sleep(p.period)
+            if p.trace:
+                pos = int(self._read("Present_Position"))
+                print(f"    to {target:4d} goal {goal:4d} pos {pos:4d}", flush=True)
+        self._write(target)
         time.sleep(0.5)
         return int(self._read("Present_Position"))
+
+
+def rehome(bus, name, desired: int) -> int:
+    """Torque off and set the homing offset so the joint reads `desired` where it is.
+
+    Position mode cannot cross the 4095/0 wrap (the servo runs the long way round
+    into the stop, which reads as a false end), so each sweep starts with the whole
+    turn ahead of it. Returns the shift (new reading - old reading)."""
+    bus.disable_torque(name)  # the servo ignores calibration writes while torque is on
+    before = int(bus.read("Present_Position", name, normalize=False))
+    bus.write("Homing_Offset", name, 0, normalize=False)
+    bus.write("Min_Position_Limit", name, 0, normalize=False)
+    bus.write("Max_Position_Limit", name, ENC - 1, normalize=False)
+    time.sleep(0.2)
+    raw = int(bus.read("Present_Position", name, normalize=False))
+    offset = (raw - desired + ENC // 2) % ENC - ENC // 2
+    bus.write("Homing_Offset", name, offset, normalize=False)
+    for _ in range(20):
+        time.sleep(0.1)
+        now = int(bus.read("Present_Position", name, normalize=False))
+        if abs(shortest(now - desired)) <= 10:
+            # A goal left from the old frame would make the joint jump on torque-on.
+            bus.write("Goal_Position", name, now, normalize=False)
+            return shortest(now - before)
+    raise RuntimeError(f"homing offset did not take effect (reads {now}, wanted {desired})")
 
 
 def restore(bus, name, old):
@@ -233,6 +278,10 @@ def main() -> int:
     ap.add_argument("--max-span", type=int, default=4000)
     ap.add_argument("--calibration", default=CFG["calibration_file"])
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--trace", action="store_true", help="print position and load at every step")
+    ap.add_argument("--range-at-contact", action="store_true",
+                    help="end the range where the load first rises at each stop, not where it stalls "
+                         "(for a compliant stop such as the ParaFlex fins, so 0/100 %% never squeeze)")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -243,7 +292,7 @@ def main() -> int:
     p = Params(
         step=args.step, period=1.0 / args.rate,
         load_pct=args.load_pct, load_delta=args.load_delta, load_max=args.load_max,
-        backoff=args.backoff, timeout=args.timeout,
+        backoff=args.backoff, timeout=args.timeout, trace=args.trace,
     )
     name, motor_id = args.joint, JOINTS[args.joint]
     bus = SerialMotorsBus(args.port, {name: Motor(motor_id, "sts3215", MotorNormMode.DEGREES)})
@@ -260,19 +309,26 @@ def main() -> int:
     }
     print(f"{name} id {motor_id}: offset {old['homing_offset']} "
           f"limits {old['range_min']}..{old['range_max']}")
-    bus.reset_calibration([name])
     probe = Probe(bus, name, p)
+    # Leave each sweep the whole turn: read the start near the bottom of the encoder
+    # before sweeping +, and the + end near the top before sweeping -.
+    edge = p.backoff + 4 * p.step
 
     try:
+        rehome(bus, name, edge)
         bus.enable_torque(name)
         print(f"finding one end at {p.step} counts / {p.period:.3f} s")
         a = probe.find_end(+1)
         print(f"  + stop {a['end']:4d}  {a['reason']:7s} load {a['load_pct']:4.1f}% "
-              f"travel {a['travel']:4d} {a['seconds']:5.1f}s")
+              f"contact {a['contact']:4d} travel {a['travel']:4d} {a['seconds']:5.1f}s")
+        shift = rehome(bus, name, ENC - 1 - edge)
+        a["end"] = (a["end"] + shift) % ENC
+        a["contact"] = (a["contact"] + shift) % ENC
+        bus.enable_torque(name)
         b = probe.find_end(-1)
         span = (a["end"] - b["end"]) % ENC
         print(f"  − stop {b['end']:4d}  {b['reason']:7s} load {b['load_pct']:4.1f}% "
-              f"travel {b['travel']:4d} {b['seconds']:5.1f}s  arc {span}")
+              f"contact {b['contact']:4d} travel {b['travel']:4d} {b['seconds']:5.1f}s  arc {span}")
 
         if not (a["valid"] and b["valid"]):
             raise RuntimeError(f"end not confirmed: {a['reason']} / {b['reason']}")
@@ -300,18 +356,20 @@ def main() -> int:
         if abs(shortest(after - 2047)) > 10:
             raise RuntimeError(f"homing offset did not take effect (present {after})")
         shift = shortest(after - at_mid)
-        new_a = (a["end"] + shift) % ENC
-        new_b = (b["end"] + shift) % ENC
+        key = "contact" if args.range_at_contact else "end"
+        new_a = (a[key] + shift) % ENC
+        new_b = (b[key] + shift) % ENC
         new_min, new_max = sorted((new_a, new_b))
         print(f"  homing {old['homing_offset']} -> {new_offset}; shift {shift:+d}; "
               f"range {new_min}..{new_max} (span {new_max - new_min})")
         if not (0 < new_min < after < new_max < ENC - 1):
             raise RuntimeError("range would wrap after homing")
-        if abs((new_max - new_min) - span) > 80:
+        if not args.range_at_contact and abs((new_max - new_min) - span) > 80:
             raise RuntimeError("homing shifted the arc unexpectedly")
 
         if not args.apply:
-            print("report only; pass --apply to write")
+            restore(bus, name, old)
+            print("report only (servo calibration restored); pass --apply to write")
             return 0
 
         cal = MotorCalibration(id=motor_id, drive_mode=0, homing_offset=new_offset,

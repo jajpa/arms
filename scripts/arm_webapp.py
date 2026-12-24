@@ -20,12 +20,42 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import cv2
+import requests
 
 from lerobot.motors import Motor, MotorCalibration, MotorNormMode, SerialMotorsBus
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from arm_config import load_config, load_replays, save_replays  # noqa: E402
+from arm_config import (  # noqa: E402
+    RELEASE_LOWER_SECONDS,
+    RELEASE_SETTLE_SECONDS,
+    connect_follower,
+    far_from,
+    load_config,
+    load_replays,
+    release_seconds,
+    save_replays,
+)
+from motor_guard import client as motor_guard  # noqa: E402
+from motor_guard.rules import load_limits as guard_limits  # noqa: E402
+from camera import (  # noqa: E402
+    CameraOffline,
+    CameraService,
+    draw_metric_grid,
+    pixel_to_table_mm as cam_pixel_to_table_mm,
+)
+from vlm_agent import (  # noqa: E402
+    compile_plan,
+    draw_overlay,
+    execute_closed_loop,
+    execute_plan,
+    load_homography,
+    plan_from_image,
+    save_run_log,
+)
 from xbox_teleop import Pad  # noqa: E402
 
 CFG = load_config()
@@ -33,17 +63,12 @@ DEV = CFG["port"]
 ARM_ID = CFG["arm_id"]
 CALIBRATION_DIR = CFG["calibration_dir"]
 PRESETS = CFG["presets"]
-DEFAULT_SIGNS = {"shoulder_pan": 1, "shoulder_lift": -1, "elbow_flex": -1, "wrist_flex": -1, "wrist_roll": 1}
-SIGNS_CFG = CFG.get("signs", DEFAULT_SIGNS)
+GUARD_LIMITS = guard_limits()
 ENCODER_MAX = 4095
 HOST = "127.0.0.1"
 PORT = 8765
-VENDOR_DIR = Path(__file__).resolve().parent / "vendor"
 
-OVERLOAD_PCT = float(CFG["safety"]["overload_pct"])
-OVERLOAD_SECONDS = float(CFG["safety"]["overload_seconds"])
-OVERLOAD_STATUS_MIN_LOAD_PCT = float(CFG["safety"].get("overload_status_min_load_pct", 50.0))
-SAFETY_INTERVAL = float(CFG["safety"]["interval"])
+GUARD_INTERVAL = 0.1
 
 COLLISION = CFG["safety"].get("collision", {})
 COLLISION_ENABLED = bool(COLLISION.get("enabled", True))
@@ -55,16 +80,8 @@ COLLISION_ACTIVE_SECONDS = float(COLLISION.get("active_seconds", 0.3))
 COLLISION_BACKOFF_DEG = float(COLLISION.get("backoff_deg", 2.0))
 COLLISION_GRIPPER = bool(COLLISION.get("gripper", False))
 
-# Manual release: move to Home first, then drop torque. Safety releases and
-# /api/stop stay immediate.
-RELEASE_TOLERANCE_DEG = 4.0
-RELEASE_MOVE_SECONDS = 1.5
-RELEASE_TIMEOUT_SECONDS = 8.0
-
 BODY = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
 JOINTS = BODY + ["gripper"]
-# The gripper holds objects, so sustained load is normal: never auto-release it.
-OVERLOAD_EXEMPT = {"gripper"}
 JOINT_IDS = {
     "shoulder_pan": 1,
     "shoulder_lift": 2,
@@ -97,8 +114,9 @@ replay_state = {
 }
 last_random_replay = None
 
+# Joints whose torque the motor guard has cut, and why. Mirrors the guard's own state.
 safety = {"released": {}, "events": []}
-overload_since = {}
+guard_seen = 0  # newest guard event already acted on
 
 # Contact guard: a joint that stalls against an obstacle while pushing is
 # frozen at the contact point and can only move away until cleared.
@@ -279,7 +297,6 @@ class PartialArm:
             bus.disconnect(disable_torque=False)
             self.bus = None
             raise ConnectionError("no servos answered")
-        bus.disable_torque(self.available)
         return self
 
     def get_observation(self):
@@ -292,18 +309,6 @@ class PartialArm:
             self.bus.sync_write("Goal_Position", goals, normalize=True)
         return {f"{name}.pos": value for name, value in goals.items()}
 
-    def disconnect(self):
-        if self.bus is None:
-            return
-        try:
-            self.bus.disable_torque(self.available)
-        except Exception:
-            pass
-        try:
-            self.bus.disconnect(disable_torque=False)
-        finally:
-            self.bus = None
-
 
 def enable_all(r):
     released = safety["released"]
@@ -315,6 +320,18 @@ def enable_all(r):
         r.bus.enable_torque(motors)
 
 
+def drop_session(r):
+    """Close the connection and leave the torque as it is: the guard keeps watching."""
+    try:
+        r.bus.disconnect(disable_torque=False)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def torque_is_on(r):
+    return any(r.bus.sync_read("Torque_Enable", _available(r), normalize=False, num_retry=3).values())
+
+
 def disable_all(r):
     if isinstance(r, PartialArm):
         r.bus.disable_torque(r.available)
@@ -323,25 +340,24 @@ def disable_all(r):
 
 
 def hold_pose(r):
-    """Set every goal to the present position, then enable torque.
-
-    A servo keeps its last Goal_Position while torque is off. Re-enabling at a
-    stale goal makes the arm jump, so re-energizing always holds where it is.
-    """
+    """Hold the arm where it is, whether it was limp or on its way to a goal."""
     if r is None:
         return
-    available = list(getattr(r, "available", JOINTS))
-    if not available:
+    joints = [j for j in _available(r) if j not in safety["released"]]
+    if not joints:
         return
     with robot_lock:
-        try:
-            pos = r.bus.sync_read("present_position", available, normalize=False)
-            goals = {j: int(pos[j]) for j in available if pos.get(j) is not None}
-            if goals:
-                r.bus.sync_write("goal_position", goals, normalize=False)
-        except Exception as e:  # noqa: BLE001
-            print(f"[hold] could not stage present pose: {e}", flush=True)
+        pos = r.bus.sync_read("Present_Position", joints, normalize=False, num_retry=3)
+        r.bus.sync_write("Goal_Position", {j: int(pos[j]) for j in joints}, normalize=False, num_retry=3)
         enable_all(r)
+
+
+def energize():
+    """Enable torque for a move. The motor guard makes a limp joint hold where it is."""
+    global torque_on
+    with robot_lock:
+        enable_all(robot)
+    torque_on = True
 
 
 def connect():
@@ -354,29 +370,24 @@ def connect():
         for _ in range(2):
             try:
                 if robot is not None:
-                    try:
-                        robot.disconnect()
-                    except Exception:
-                        pass
+                    drop_session(robot)
                 robot = SO101Follower(
                     SO101FollowerConfig(port=DEV, id=ARM_ID, calibration_dir=CALIBRATION_DIR)
                 )
-                robot.connect(calibrate=False)
+                connect_follower(robot)
                 torque_on = True
                 return None
             except Exception as e:  # noqa: BLE001
                 last = e
-                try:
-                    if robot is not None:
-                        robot.disconnect()
-                except Exception:
-                    pass
+                print(f"[connect] full connect failed: {type(e).__name__}: {e}", flush=True)
+                if robot is not None:
+                    drop_session(robot)
                 time.sleep(0.6)
 
         # Full handshake needs all six; fall back to the joints that answer.
         try:
             robot = PartialArm(DEV, ARM_ID).connect()
-            torque_on = False
+            torque_on = torque_is_on(robot)
             return None
         except Exception as e:  # noqa: BLE001
             robot = None
@@ -391,10 +402,7 @@ def reconnect():
     global robot, torque_on
     with robot_lock:
         if robot is not None:
-            try:
-                robot.disconnect()
-            except Exception:
-                pass
+            drop_session(robot)
         robot = None
         torque_on = False
     return connect()
@@ -438,7 +446,11 @@ def get_state():
             "baselines": {j: round(v, 1) for j, v in load_baseline.items()},
             "events": collision_state["events"][-5:],
         },
-        "signs": SIGNS_CFG,
+        "guard": {
+            "load_pct": GUARD_LIMITS.load_limit_pct,
+            "load_seconds": GUARD_LIMITS.load_seconds,
+            "temperature_c": GUARD_LIMITS.temperature_limit_c,
+        },
     }
     if robot is None:
         st["error"] = "not connected"
@@ -520,25 +532,27 @@ def _move(targets, duration):
     global torque_on
     move_state.update({"running": True, "stop": False, "targets": targets})
     try:
+        energize()
         with robot_lock:
-            enable_all(robot)
-            torque_on = True
-        obs = robot.get_observation()
+            obs = robot.get_observation()
         start = {j: obs[f"{j}.pos"] for j in targets}
         steps = max(1, int(duration * 50))
         for i in range(1, steps + 1):
-            if move_state["stop"]:
-                break
             a = i / steps
             action = {f"{j}.pos": start[j] + (targets[j] - start[j]) * a for j in targets}
             stamp = time.monotonic()
             for joint in targets:
                 last_cmd[joint] = stamp
             with robot_lock:
+                # Checked under the lock: a contact stop writes its own goal, which a
+                # late step must not overwrite.
+                if move_state["stop"]:
+                    break
                 robot.send_action(action)
             time.sleep(1.0 / 50.0)
     except Exception as e:  # noqa: BLE001
         move_state["error"] = f"{type(e).__name__}: {e}"
+        sync_guard()  # a caller that sees the move end must also see why
     finally:
         move_state.update({"running": False, "targets": {}})
 
@@ -687,9 +701,8 @@ def _run_replay(replay, loop=False, speed=1.0):
         "error": None,
     })
     try:
+        energize()
         with robot_lock:
-            enable_all(robot)
-            torque_on = True
             obs = robot.get_observation()
         current = {}
         for j in JOINTS:
@@ -747,6 +760,8 @@ def _run_replay(replay, loop=False, speed=1.0):
                                 if j not in safety["released"]:
                                     last_cmd[j] = stamp
                             with robot_lock:
+                                if move_state["stop"] or replay_state["stop"]:
+                                    break
                                 robot.send_action(action)
                         time.sleep(1.0 / 50.0)
 
@@ -764,6 +779,7 @@ def _run_replay(replay, loop=False, speed=1.0):
         err = f"{type(e).__name__}: {e}"
         replay_state["error"] = err
         move_state["error"] = err
+        sync_guard()
     finally:
         replay_state.update({
             "running": False,
@@ -812,10 +828,11 @@ def _available(r):
 
 
 def clear_safety():
-    safety["released"].clear()
-    safety["events"].clear()
-    overload_since.clear()
+    """Acknowledge everything. Returns the joints the guard keeps off, with the reason."""
+    refused = motor_guard.clear(DEV)["refused"]
     clear_collision()
+    sync_guard()
+    return refused
 
 
 def clear_collision():
@@ -825,44 +842,81 @@ def clear_collision():
     load_baseline.clear()
 
 
-def pose_reached(pose, tolerance=RELEASE_TOLERANCE_DEG):
-    r = robot
-    if r is None:
-        return False
-    try:
-        with robot_lock:
-            obs = r.get_observation()
-    except Exception:  # noqa: BLE001
-        return False
-    for joint, want in pose.items():
-        cur = obs.get(f"{joint}.pos")
-        if cur is None or abs(float(cur) - float(want)) > tolerance:
-            return False
-    return True
+def sync_guard():
+    """Take over the guard's verdicts: end the running move, exclude the joints it cut."""
+    global guard_seen, torque_on
+    st = motor_guard.status(DEV)
+    cut = {name: m["latch"] for name, m in st["motors"].items() if m["latch"]}
+    newest = st["events"][-1]["seq"] if st["events"] else 0
+    safety["released"] = cut
+    safety["events"] = sorted(cut.values(), key=lambda x: x["seq"])
+    if newest > guard_seen:
+        move_state["stop"] = True
+        replay_state["stop"] = True
+        torque_on = False
+    guard_seen = newest  # it restarts from 0 with the guard
+
+
+def guard_loop():
+    last_error = None
+    while True:
+        try:
+            if robot is not None:
+                sync_guard()
+            last_error = None
+        except Exception as e:  # noqa: BLE001
+            if str(e) != last_error:
+                last_error = str(e)
+                print(f"[guard] {type(e).__name__}: {e}", flush=True)
+        time.sleep(GUARD_INTERVAL)
+
+
+def body_joints():
+    with robot_lock:
+        obs = robot.get_observation()
+    return {j: obs[f"{j}.pos"] for j in BODY if f"{j}.pos" in obs}
+
+
+def _release_step(pose, duration):
+    """One move of the release. Raises when it was cut short: the arm then keeps holding."""
+    move_state.pop("error", None)
+    if not start_move(pose, duration):
+        raise RuntimeError("not released: another move is running")
+    move_thread.join()
+    time.sleep(RELEASE_SETTLE_SECONDS)
+    if move_state.get("error"):
+        raise RuntimeError(f"release cut short: {move_state['error']}")
+    if move_state["stop"]:
+        raise RuntimeError("release stopped; joints with torque are still holding")
 
 
 def release_arm():
-    """Manual release: move to Home first, then disable torque."""
+    """Manual release: Home, stand still, lower the gripper to the table, torque off.
+
+    The jaws keep their opening until the torque goes. Anything that keeps the arm from
+    Home leaves it holding, because letting go there would drop it.
+    """
     global torque_on
-    limits = get_limits()
-    home = PRESETS.get("Home")
-    if robot is not None and home and limits:
-        targets = {
-            j: collision_clamp(j, clamp(j, v, limits))
-            for j, v in home.items()
-            if j in limits
-        }
-        if targets and not pose_reached(targets):
-            if move_state["running"] or replay_state["running"]:
-                stop_motion(wait_seconds=2.0)
-            if start_move(targets, RELEASE_MOVE_SECONDS):
-                deadline = time.monotonic() + RELEASE_TIMEOUT_SECONDS
-                while move_state["running"] and time.monotonic() < deadline:
-                    time.sleep(0.05)
-    if robot is not None:
-        with robot_lock:
-            disable_all(robot)
-            torque_on = False
+    if robot is None:
+        return
+    with robot_lock:
+        torque_on = torque_is_on(robot)
+    if not torque_on:
+        return
+    stop_motion(wait_seconds=2.0)
+    now = body_joints()
+    home = {j: v for j, v in PRESETS["Home"].items() if j in now and j not in safety["released"]}
+    _release_step(home, release_seconds(now, home))
+    off = far_from(home, body_joints())
+    if off:
+        raise RuntimeError(
+            f"not released, still holding: the arm did not reach Home (degrees off: {off}). Clear what is in "
+            "the way, or support the arm by hand and run: python -m motor_guard off"
+        )
+    _release_step({j: v for j, v in CFG["rest_pose"].items() if j in home}, RELEASE_LOWER_SECONDS)
+    with robot_lock:
+        disable_all(robot)
+        torque_on = False
 
 
 def collision_clamp(joint, value):
@@ -878,6 +932,10 @@ def collision_clamp(joint, value):
 
 def _block_joint(r, joint, present_raw, direction, load_pct, error_deg):
     """Retreat off the contact and forbid the contacted direction."""
+    # A blocked joint invalidates the rest of the path. Set before the goal write so
+    # the running move cannot overwrite it.
+    move_state["stop"] = True
+    replay_state["stop"] = True
     cal = getattr(r.bus, "calibration", None) or {}
     margin_raw = round(COLLISION_BACKOFF_DEG * ENCODER_MAX / 360.0)
     goal_raw = int(present_raw) - direction * margin_raw
@@ -887,7 +945,6 @@ def _block_joint(r, joint, present_raw, direction, load_pct, error_deg):
     except Exception as e:  # noqa: BLE001
         print(f"[contact] failed to hold {joint}: {e}", flush=True)
     limit_deg = normalized_from_raw(joint, goal_raw, cal) if cal else 0.0
-    now = time.time()
     event = {
         "joint": joint,
         "direction": "increase" if direction > 0 else "decrease",
@@ -906,8 +963,6 @@ def _block_joint(r, joint, present_raw, direction, load_pct, error_deg):
     collision_state["events"] = collision_state["events"][-20:]
     collision_streak.pop(joint, None)
     load_baseline.pop(joint, None)
-    move_state["stop"] = True  # a blocked joint invalidates the rest of the path
-    replay_state["stop"] = True
     print(f"[contact] {joint}: {event}", flush=True)
 
 
@@ -969,7 +1024,7 @@ def collision_check():
 
 
 def collision_loop():
-    """Detect contact from servo load while a joint is being commanded.
+    """Detect contact from load while a joint is commanded.
 
     Each joint learns the load it carries while moving freely. Contact is a load
     above the absolute `load_pct` floor *and* `load_delta_pct` above that learned
@@ -980,75 +1035,10 @@ def collision_loop():
     """
     while True:
         try:
-            if COLLISION_ENABLED:
-                collision_check()
+            collision_check()
         except Exception as e:  # noqa: BLE001
             print(f"[contact] monitor error: {type(e).__name__}: {e}", flush=True)
         time.sleep(COLLISION_INTERVAL)
-
-
-def overloaded(load, status, torque):
-    """Load/alarm test; the servo's overload flag alone is not enough."""
-    return bool(torque) and bool(
-        load >= OVERLOAD_PCT * 10
-        or (status & (0x04 | 0x08))  # temperature / current
-        or (
-            (status & 0x20)  # servo overload flag
-            and load >= OVERLOAD_STATUS_MIN_LOAD_PCT * 10
-        )
-    )
-
-
-def safety_loop():
-    """Release a single joint if it stays overloaded for OVERLOAD_SECONDS."""
-    global torque_on
-    while True:
-        try:
-            r = robot
-            if r is not None and getattr(r, "is_connected", False):
-                available = [
-                    j for j in _available(r)
-                    if j not in safety["released"] and j not in OVERLOAD_EXEMPT
-                ]
-                if available:
-                    with robot_lock:
-                        loads = r.bus.sync_read("present_load", available, normalize=False)
-                        statuses = r.bus.sync_read("status", available, normalize=False)
-                        torques = r.bus.sync_read("torque_enable", available, normalize=False)
-                    now = time.time()
-                    for joint in available:
-                        load = abs(loads.get(joint) or 0)
-                        status = statuses.get(joint) or 0
-                        torque = torques.get(joint) or 0
-                        overloaded_now = overloaded(load, status, torque)
-                        if not overloaded_now:
-                            overload_since.pop(joint, None)
-                            continue
-                        started = overload_since.setdefault(joint, now)
-                        if now - started < OVERLOAD_SECONDS:
-                            continue
-                        try:
-                            with robot_lock:
-                                r.bus.disable_torque([joint])
-                        except Exception as e:  # noqa: BLE001
-                            print(f"[safety] failed to release {joint}: {e}", flush=True)
-                            continue
-                        event = {
-                            "joint": joint,
-                            "seconds": round(now - started, 1),
-                            "load_pct": round(load / 10.0, 1),
-                            "status": status,
-                            "at": time.strftime("%H:%M:%S"),
-                        }
-                        safety["released"][joint] = event
-                        safety["events"].append(event)
-                        safety["events"] = safety["events"][-20:]
-                        overload_since.pop(joint, None)
-                        torque_on = False
-                        print(f"[safety] released {joint}: {event}", flush=True)
-        except Exception as e:  # noqa: BLE001
-            print(f"[safety] monitor error: {type(e).__name__}: {e}", flush=True)
-        time.sleep(SAFETY_INTERVAL)
 
 
 INDEX_HTML = r"""<!doctype html>
@@ -1151,8 +1141,7 @@ INDEX_HTML = r"""<!doctype html>
     font-size: 13px; cursor: pointer;
   }
   .tabs button.active { color: var(--foreground); border-bottom-color: var(--foreground); }
-  #arm3d { width: 100%; height: 560px; display: block; border-radius: 8px; touch-action: none; background: #0e0e11; }
-  .tab-3d-toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+
   .badge {
     display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 6px;
     font-size: 11px; font-weight: 500; line-height: 1.6;
@@ -1228,7 +1217,7 @@ INDEX_HTML = r"""<!doctype html>
   <div class="tabs">
     <button class="tab active" data-tab="control">Control</button>
     <button class="tab" data-tab="replays">Replays</button>
-    <button class="tab" data-tab="3d">3D</button>
+    <button class="tab" data-tab="vision">Vision</button>
   </div>
 
   <section id="tab-control">
@@ -1236,7 +1225,7 @@ INDEX_HTML = r"""<!doctype html>
   <div id="safety-banner" class="banner" style="display:none; border-color:rgba(248,113,113,.5); background:rgba(248,113,113,.08); color:var(--destructive)"></div>
   <div id="contact-banner" class="banner" style="display:none; border-color:rgba(245,158,11,.5); background:rgba(245,158,11,.08); color:#fbbf24"></div>
 
-  <div class="banner">The arm holds its pose while torque is on. Before moving, ensure the workspace is clear and the arm can travel without obstruction. <b>Release</b> moves to <b>Home</b>, then makes all joints limp. Sliders set <b>targets</b>; the large joint value is the <b>live</b> position. When contact detection is enabled, a servo whose load spikes above its free-motion level stops at contact and refuses to push further in that direction.</div>
+  <div class="banner">The arm holds its pose while torque is on. Before moving, ensure the workspace is clear and the arm can travel without obstruction. <b>Release</b> moves to <b>Home</b>, lowers the gripper to the table, then makes all joints limp. Sliders set <b>targets</b>; the large joint value is the <b>live</b> position. When contact detection is enabled, a servo whose load spikes above its free-motion level stops at contact and refuses to push further in that direction.</div>
 
   <div class="section">
     <div class="section-head"><h2>Control</h2><span class="muted">targets, presets, and per-joint moves</span></div>
@@ -1264,6 +1253,7 @@ INDEX_HTML = r"""<!doctype html>
 
   <div class="section">
     <div class="section-head"><h2>Servo health</h2><span class="muted">live telemetry, 1 Hz</span></div>
+    <div class="muted" id="guard-limits" style="margin-bottom:10px"></div>
     <div class="summary" id="health-summary"></div>
     <div class="card">
       <table class="health-table" id="health-table">
@@ -1279,7 +1269,7 @@ INDEX_HTML = r"""<!doctype html>
   </section>
 
   <section id="tab-replays" hidden>
-    <div class="banner">Play expressive DUM-E sequences over time or build your own multi-step timelines. Leave a joint blank in a step to keep its previous position. <b>Stop</b> halts playback immediately; <b>Release</b> moves to <b>Home</b> first.</div>
+    <div class="banner">Play expressive DUM-E sequences over time or build your own multi-step timelines. Leave a joint blank in a step to keep its previous position. <b>Stop</b> halts playback immediately; <b>Release</b> moves to <b>Home</b> and lowers the gripper first.</div>
 
     <div class="toolbar" style="margin-bottom:16px">
       <span class="lbl">Speed</span>
@@ -1331,17 +1321,119 @@ INDEX_HTML = r"""<!doctype html>
     </div>
   </section>
 
-  <section id="tab-3d" hidden>
-    <div class="card">
-      <div class="section-head"><h2>3D arm</h2><span class="muted">drag the cyan target to pose; three.js from CDN</span></div>
-      <div class="tab-3d-toolbar">
-        <label class="live-toggle"><input type="checkbox" id="live3d"> Live follow</label>
-        <button id="apply3d" class="primary">Apply to arm</button>
-        <button id="sync3d">Sync to arm</button>
-        <span class="lbl" id="ik-status" style="margin-left:auto">drag the target</span>
+  <section id="tab-vision" hidden>
+    <style>
+      .vision-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(320px, 1fr); gap: 16px; }
+      @media (max-width: 1100px) { .vision-grid { grid-template-columns: 1fr; } }
+      .vision-badges { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+      .vision-frame-wrap { background: var(--background); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+      #vision-frame { display: block; width: 100%; height: auto; cursor: crosshair; }
+      .vision-caption { margin-top: 8px; font-size: 12px; color: var(--muted-foreground); }
+      .vision-textarea { width: 100%; box-sizing: border-box; background: var(--background); color: var(--foreground); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; font-family: inherit; font-size: 14px; line-height: 1.45; resize: vertical; }
+      .vision-textarea:focus { outline: 2px solid var(--ring); outline-offset: 1px; }
+      .vision-chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0 12px; }
+      .vchip { background: var(--background); color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+      .vchip:hover { color: var(--foreground); border-color: var(--ring); }
+      .vision-status { margin-top: 12px; padding: 8px 12px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--background); font-size: 13px; color: var(--muted); }
+      .vision-status.work { color: #fbbf24; border-color: rgba(245,158,11,.35); background: rgba(245,158,11,.06); }
+      .vision-status.ok { color: #34d399; border-color: rgba(52,211,153,.35); background: rgba(52,211,153,.06); }
+      .vision-status.err { color: var(--destructive); border-color: rgba(248,113,113,.35); background: rgba(248,113,113,.06); }
+      #vision-plan-card { grid-column: 1 / -1; }
+      .vp-summary { font-size: 15px; font-weight: 500; margin-bottom: 12px; }
+      .vp-steps { display: flex; flex-direction: column; gap: 8px; }
+      .vstep { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--background); }
+      .vstep-idx { width: 24px; height: 24px; border-radius: 999px; background: var(--border); color: var(--foreground); display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; flex-shrink: 0; }
+      .vstep-tool { font-weight: 600; font-size: 13.5px; }
+      .vstep-label { color: var(--muted); font-size: 13px; }
+      .vstep-coords { margin-left: auto; font-size: 12px; color: var(--muted-foreground); }
+      .vstep-clarify { border-color: rgba(245,158,11,.4); background: rgba(245,158,11,.06); color: #fbbf24; }
+      .vp-section-title { margin: 16px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted-foreground); }
+      .vp-targets { display: flex; gap: 8px; flex-wrap: wrap; }
+      .vp-history { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
+      .hist-warn { color: #fbbf24; }
+      .hist-ok { color: var(--muted); }
+      .vp-raw-details { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 10px; }
+      .vp-raw-details summary { cursor: pointer; font-size: 12.5px; color: var(--muted-foreground); user-select: none; }
+      .vp-raw-pre { margin: 10px 0 0; padding: 12px; background: var(--background); border: 1px solid var(--border); border-radius: var(--radius); font-size: 12px; white-space: pre-wrap; word-break: break-word; overflow: visible; }
+    </style>
+    <div class="vision-grid">
+      <div class="card">
+        <div class="section-head">
+          <h2>Camera</h2>
+          <div class="vision-badges">
+            <span class="badge warn" id="vb-camera">camera: checking</span>
+            <span class="badge warn" id="vb-calib">uncalibrated</span>
+            <span class="badge bad" id="vb-vlm">vlm: checking</span>
+          </div>
+        </div>
+        <div class="toolbar" style="margin-bottom:12px">
+          <button id="vision-refresh">Refresh frame</button>
+          <button id="vision-calibrate">Calibrate ArUco</button>
+          <label class="live-toggle"><input type="checkbox" id="vision-grid" checked> Metric grid</label>
+          <label class="live-toggle"><input type="checkbox" id="vision-overlay" checked> Plan overlay</label>
+        </div>
+        <div class="vision-frame-wrap">
+          <img id="vision-frame" alt="Overhead workspace">
+        </div>
+        <div id="vision-click-mm" class="vision-caption mono">Click image to read table (X, Y) mm</div>
       </div>
-      <div class="chart-wrap"><canvas id="arm3d" width="1000" height="560"></canvas></div>
-      <div id="arm3d-error" class="err"></div>
+
+      <div class="card">
+        <div class="section-head">
+          <h2>Command</h2>
+          <span class="muted">Ctrl/Cmd+Enter to plan</span>
+        </div>
+        <textarea id="vision-prompt" class="vision-textarea" rows="3" placeholder="e.g. Pick up the blue box and put it on the right side"></textarea>
+        <div class="vision-chips">
+          <button type="button" class="vchip">Pick up the blue box and put it on the right side</button>
+          <button type="button" class="vchip">Hover over the blue box</button>
+          <button type="button" class="vchip">Wave hello</button>
+          <button type="button" class="vchip">Go home</button>
+        </div>
+        <div class="toolbar" style="margin-bottom:8px">
+          <button id="vision-plan" class="primary" style="flex:1">Plan (VLM)</button>
+        </div>
+        <div id="vision-clarify-wrap" hidden style="margin-bottom:8px">
+          <div class="vp-section-title">Clarification</div>
+          <div id="vision-clarify-q" class="muted" style="margin-bottom:6px"></div>
+          <div style="display:flex; gap:8px">
+            <input type="text" id="vision-clarify-a" style="flex:1" placeholder="Your answer to the planner...">
+            <button id="vision-clarify-send" class="primary">Respond</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <button id="vision-exec-dry" disabled>Dry-run</button>
+          <button id="vision-exec-live" class="primary" disabled>Execute on arm</button>
+          <label class="live-toggle"><input type="checkbox" id="vision-verify"> Verify loop</label>
+          <button id="vision-stop" class="danger" style="margin-left:auto">Stop</button>
+        </div>
+        <div id="vision-status" class="vision-status">idle</div>
+      </div>
+
+      <div class="card" id="vision-plan-card">
+        <div class="section-head">
+          <h2>Plan</h2>
+          <div class="vision-badges">
+            <span class="badge" id="vp-valid">none</span>
+            <span class="badge" id="vp-elapsed" hidden></span>
+            <span class="badge" id="vp-source" hidden></span>
+          </div>
+        </div>
+        <div id="vp-summary" class="vp-summary muted">No plan yet. Enter a command and click Plan (VLM).</div>
+        <div id="vp-steps" class="vp-steps"></div>
+        <div id="vp-targets-wrap" hidden>
+          <div class="vp-section-title">Targets</div>
+          <div id="vp-targets" class="vp-targets"></div>
+        </div>
+        <div id="vp-history-wrap" hidden>
+          <div class="vp-section-title">Execution history</div>
+          <ol id="vp-history" class="vp-history mono"></ol>
+        </div>
+        <details class="vp-raw-details" id="vp-raw-details" hidden>
+          <summary>Raw JSON</summary>
+          <pre id="vp-raw" class="vp-raw-pre mono"></pre>
+        </details>
+      </div>
     </div>
   </section>
 
@@ -1359,6 +1451,7 @@ const jogTimers = {}, jogLast = {}, jogPending = {};
 let presets = {};
 let missingJoints = [];
 let releasedJoints = [];
+let guard = { load_pct: 0, load_seconds: 0, temperature_c: 0 };  // from /api/state
 let blockedJoints = [];
 
 function unitFor(j) { return j.name === "gripper" ? "%" : "deg"; }
@@ -1527,12 +1620,14 @@ async function pollState() {
     });
 
     releasedJoints = (s.safety && s.safety.released) || [];
+    guard = s.guard;
+    $("guard-limits").textContent = `The motor guard cuts a motor's torque at ${guard.load_pct}% load for ${guard.load_seconds} s, or above ${guard.temperature_c} °C.`;
     const safetyEvents = (s.safety && s.safety.events) || [];
     const sb = $("safety-banner");
     if (safetyEvents.length) {
       const ev = safetyEvents[safetyEvents.length - 1];
       sb.style.display = "block";
-      sb.textContent = `Safety release: ${ev.joint} held ≥ ${ev.seconds}s overload (peak ${ev.load_pct}% load, status 0x${ev.status.toString(16)}) at ${ev.at} — torque disabled on that joint. Clear safety, then Hold to re-energize.`;
+      sb.textContent = `Motor guard, ${ev.at}: ${ev.message}. Find the cause, then Clear safety and Hold to re-energize.`;
     } else {
       sb.style.display = "none";
     }
@@ -1555,13 +1650,6 @@ async function pollState() {
       if (live[name] != null) setTarget(name, Math.round(live[name] * 100) / 100);
     });
 
-    window.arm = {
-      live,
-      joints: joints.map(j => ({ name: j.name, lo: j.lo, hi: j.hi, unit: j.unit })),
-      partial: !!s.partial,
-      signs: s.signs || {},
-    };
-
     if (s.connected) {
       s.joints.forEach(j => {
         if (j.value == null) return;
@@ -1581,10 +1669,17 @@ function statusBadge(v) {
   const names = STATUS_BITS.filter(([bit]) => v & bit).map(([, name]) => name);
   return `<span class="badge bad">${names.length ? names.join(", ") : "0x" + v.toString(16)}</span>`;
 }
+// Red where the motor guard cuts the torque, yellow when getting close to it.
+function tempTone(t) { return t > guard.temperature_c ? "bad" : t > guard.temperature_c - 4 ? "warn" : "ok"; }
+function loadBadge(v) {
+  if (v == null) return "—";
+  const load = Math.abs(v);
+  const cls = load >= guard.load_pct ? "bad" : load >= 0.7 * guard.load_pct ? "warn" : "";
+  return `<span class="badge ${cls}">${fmt(v, 0)} %</span>`;
+}
 function tempBadge(t) {
   if (t == null) return "—";
-  const cls = t >= 60 ? "bad" : t >= 50 ? "warn" : "ok";
-  return `<span class="badge ${cls}">${t} °C</span>`;
+  return `<span class="badge ${tempTone(t)}">${t} °C</span>`;
 }
 function voltBadge(v) {
   if (v == null) return "—";
@@ -1605,7 +1700,7 @@ function renderHealthSummary(rows) {
   const maxT = temps.length ? Math.max(...temps) : null;
   const minV = volts.length ? Math.min(...volts) : null;
   $("health-summary").innerHTML = [
-    healthCard("Hottest servo", maxT == null ? "—" : `${maxT} °C`, maxT == null ? "" : maxT >= 60 ? "bad" : maxT >= 50 ? "warn" : "ok"),
+    healthCard("Hottest servo", maxT == null ? "—" : `${maxT} °C`, maxT == null ? "" : tempTone(maxT)),
     healthCard("Lowest voltage", minV == null ? "—" : `${minV.toFixed(1)} V`, minV == null ? "" : minV < 10.5 ? "bad" : minV < 11.2 ? "warn" : "ok"),
     healthCard("Alarms", rows.length ? `${alarms} / ${rows.length}` : "—", !rows.length ? "" : alarms ? "bad" : "ok"),
     healthCard("Torque on", rows.length ? `${torque} / ${rows.length}` : "—", rows.length && torque ? "ok" : ""),
@@ -1642,7 +1737,7 @@ async function pollTelemetry() {
         <td>${blockedJoints.includes(j.name) ? '<span class="badge warn">contact</span>' : releasedJoints.includes(j.name) ? '<span class="badge bad">released</span>' : statusBadge(d.status)}</td>
         <td>${tempBadge(d.temperature)}</td>
         <td>${voltBadge(d.voltage)}</td>
-        <td>${fmt(d.load_pct, 0)} %</td>
+        <td>${loadBadge(d.load_pct)}</td>
         <td>${fmt(d.current_ma, 1)} mA</td>
         <td>${fmt(d.speed_deg_s, 0)} °/s</td>
         <td>${d.torque ? '<span class="badge ok">on</span>' : '<span class="badge">off</span>'}</td>
@@ -1707,7 +1802,8 @@ document.querySelectorAll(".tabs .tab").forEach(btn => {
     document.querySelectorAll(".tabs .tab").forEach(b => b.classList.toggle("active", b === btn));
     $("tab-control").hidden = btn.dataset.tab !== "control";
     $("tab-replays").hidden = btn.dataset.tab !== "replays";
-    $("tab-3d").hidden = btn.dataset.tab !== "3d";
+    $("tab-vision").hidden = btn.dataset.tab !== "vision";
+    if (btn.dataset.tab === "vision") refreshVision();
   });
 });
 
@@ -2016,264 +2112,323 @@ setInterval(pollState, 150);
 setInterval(pollTelemetry, 1000);
 pollState();
 fetchReplays();
-</script>
 
-<script type="importmap">
-{ "imports": {
-  "three": "/vendor/three/three.module.js",
-  "three/addons/": "/vendor/three/"
-} }
-</script>
-<script type="module">
-import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-
-const $ = (id) => document.getElementById(id);
-const errBox = $('arm3d-error');
-const statusEl = $('ik-status');
-const D2R = Math.PI / 180, R2D = 180 / Math.PI;
-
-const BODY = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll'];
-const SIGNS = { shoulder_pan: 1, shoulder_lift: -1, elbow_flex: -1, wrist_flex: -1, wrist_roll: 1 };
-const FALLBACK = { shoulder_pan: [-110, 110], shoulder_lift: [-100, 100], elbow_flex: [-97, 97], wrist_flex: [-95, 95], wrist_roll: [-165, 165] };
-
-function limits(name) {
-  const arm = window.arm;
-  const j = arm && arm.joints && arm.joints.find(x => x.name === name);
-  return j ? [j.lo, j.hi] : FALLBACK[name];
+// ---- Vision & Plain-Language tab ----
+let visionPollTimer = null;
+function visionFrameUrl() {
+  const g = $("vision-grid").checked ? 1 : 0;
+  const o = $("vision-overlay").checked ? 1 : 0;
+  return `/api/vision/frame.jpg?grid=${g}&overlay=${o}&t=${Date.now()}`;
 }
-
-let renderer, camera, controls, scene, root, pan, lift, elbow, wristFlex, wristRoll, gripper, jaw1, jaw2, endTip, target;
-const joints = [];
-
-try {
-  const canvas = $('arm3d');
-  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.setSize(canvas.width || 1000, canvas.height || 560, false);
-
-  scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x0e0e11);
-  camera = new THREE.PerspectiveCamera(50, (canvas.width || 1000) / (canvas.height || 560), 0.005, 5);
-  camera.position.set(0.8, 0.55, 0.8);
-  controls = new OrbitControls(camera, renderer.domElement);
-  controls.enableDamping = true;
-  controls.target.set(0, 0.0, 0);
-  controls.update();
-
-  scene.add(new THREE.AmbientLight(0xffffff, 0.75));
-  const key = new THREE.DirectionalLight(0xffffff, 1.1); key.position.set(1, 2, 1.2); scene.add(key);
-  const rim = new THREE.DirectionalLight(0xffffff, 0.35); rim.position.set(-1, 0.4, -0.8); scene.add(rim);
-
-  const grid = new THREE.GridHelper(0.6, 20, 0x27272a, 0x1c1c20);
-  grid.position.y = -0.004; scene.add(grid);
-
-  const linkMat = new THREE.MeshStandardMaterial({ color: 0xe4e4e7, roughness: 0.55, metalness: 0.1 });
-  const accentMat = new THREE.MeshStandardMaterial({ color: 0x22d3ee, roughness: 0.3, metalness: 0.1 });
-  const servoMat = new THREE.MeshStandardMaterial({ color: 0x3f3f46, roughness: 0.45, metalness: 0.4 });
-  const targetMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee });
-
-  function box(w, h, d, mat, x, y, z) { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat); m.position.set(x, y, z); return m; }
-  function cyl(r, h, mat, x, y, z, ax) { const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 20), mat); m.position.set(x, y, z); if (ax) m.rotation[ax] = Math.PI / 2; return m; }
-
-  const L = { shoulder: 0.06, upper: 0.116, fore: 0.135, wrist: 0.075, gripper: 0.055 };
-  const REACH = L.upper + L.fore + L.wrist + L.gripper;
-  const MIN_REACH = 0.04;
-
-  root = new THREE.Group(); scene.add(root);
-  root.add(box(0.09, 0.012, 0.09, servoMat, 0, 0.006, 0));
-  root.add(box(0.05, 0.046, 0.05, linkMat, 0, 0.035, 0));
-
-  pan = new THREE.Group(); pan.position.set(0, L.shoulder, 0); root.add(pan);
-  pan.add(cyl(0.02, 0.03, servoMat, 0, -0.015, 0, 'x'));
-
-  lift = new THREE.Group(); pan.add(lift);
-  lift.add(box(0.028, 0.028, L.upper, linkMat, 0, 0, L.upper / 2));
-
-  elbow = new THREE.Group(); elbow.position.set(0, 0, L.upper); lift.add(elbow);
-  elbow.add(cyl(0.024, 0.034, servoMat, 0, 0, 0, 'x'));
-  elbow.add(box(0.026, 0.026, L.fore, linkMat, 0, 0, L.fore / 2));
-
-  wristFlex = new THREE.Group(); wristFlex.position.set(0, 0, L.fore); elbow.add(wristFlex);
-  wristFlex.add(box(0.022, 0.022, L.wrist, linkMat, 0, 0, L.wrist / 2));
-
-  wristRoll = new THREE.Group(); wristRoll.position.set(0, 0, L.wrist); wristFlex.add(wristRoll);
-  wristRoll.add(cyl(0.02, 0.02, servoMat, 0, 0, 0, 'z'));
-
-  gripper = new THREE.Group(); gripper.position.set(0, 0, L.gripper * 0.4); wristRoll.add(gripper);
-  jaw1 = box(0.012, 0.006, L.gripper, linkMat, 0, 0.008, L.gripper / 2); gripper.add(jaw1);
-  jaw2 = box(0.012, 0.006, L.gripper, linkMat, 0, -0.008, L.gripper / 2); gripper.add(jaw2);
-
-  endTip = new THREE.Group(); endTip.position.set(0, 0, L.gripper); gripper.add(endTip);
-
-  target = new THREE.Mesh(new THREE.SphereGeometry(0.026, 28, 18), targetMat); scene.add(target);
-  target.renderOrder = 999;
-  target.material.depthTest = false;
-  window.arm3dTarget = target;
-  window.arm3dCam = camera;
-  window.arm3dRenderer = renderer;
-  target.add(new THREE.Mesh(new THREE.SphereGeometry(0.055, 16, 12), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0 })));
-
-  joints.push(
-    { name: 'shoulder_pan', group: pan, axis: new THREE.Vector3(0, 1, 0), deg: 0 },
-    { name: 'shoulder_lift', group: lift, axis: new THREE.Vector3(1, 0, 0), deg: 0 },
-    { name: 'elbow_flex', group: elbow, axis: new THREE.Vector3(1, 0, 0), deg: 0 },
-    { name: 'wrist_flex', group: wristFlex, axis: new THREE.Vector3(1, 0, 0), deg: 0 },
-    { name: 'wrist_roll', group: wristRoll, axis: new THREE.Vector3(0, 0, 1), deg: 0 },
-  );
-
-  function applyAngles() {
-    const a = {};
-    joints.forEach(j => { a[j.name] = j.deg; });
-    const S = (window.arm && window.arm.signs) || SIGNS;
-    pan.rotation.y = a.shoulder_pan * (S.shoulder_pan != null ? S.shoulder_pan : 1) * D2R;
-    lift.rotation.x = a.shoulder_lift * (S.shoulder_lift != null ? S.shoulder_lift : -1) * D2R;
-    elbow.rotation.x = a.elbow_flex * (S.elbow_flex != null ? S.elbow_flex : -1) * D2R;
-    wristFlex.rotation.x = a.wrist_flex * (S.wrist_flex != null ? S.wrist_flex : -1) * D2R;
-    wristRoll.rotation.z = a.wrist_roll * (S.wrist_roll != null ? S.wrist_roll : 1) * D2R;
-    root.updateMatrixWorld(true);
+function setStatus(text, kind = "idle") {
+  const el = $("vision-status");
+  el.textContent = text;
+  el.className = "vision-status" + (kind === "idle" ? "" : " " + kind);
+}
+function setBadge(el, text, cls) {
+  el.textContent = text;
+  el.className = "badge" + (cls ? " " + cls : "");
+}
+function renderHistory(history) {
+  const wrap = $("vp-history-wrap");
+  const list = $("vp-history");
+  list.textContent = "";
+  if (!Array.isArray(history) || !history.length) {
+    wrap.hidden = true;
+    return;
   }
-
-  function syncFromLive() {
-    const arm = window.arm;
-    if (!arm) return;
-    joints.forEach(j => { const v = arm.live[j.name]; if (v != null) j.deg = v; });
-    const g = arm.live.gripper;
-    if (g != null) { const open = 0.004 + (g / 100) * 0.014; jaw1.position.y = open; jaw2.position.y = -open; }
-    applyAngles();
-    endTip.getWorldPosition(target.position);
-  }
-
-  function solveIK(t) {
-    const end = new THREE.Vector3();
-    for (let iter = 0; iter < 40; iter++) {
-      endTip.getWorldPosition(end);
-      if (end.distanceTo(t) < 1e-4) break;
-      for (let i = joints.length - 1; i >= 0; i--) {
-        const j = joints[i];
-        const jp = j.group.getWorldPosition(new THREE.Vector3());
-        const axis = j.axis.clone().transformDirection(j.group.matrixWorld).normalize();
-        const toEnd = end.clone().sub(jp);
-        const toTgt = t.clone().sub(jp);
-        const pe = toEnd.clone().addScaledVector(axis, -toEnd.dot(axis));
-        const pt = toTgt.clone().addScaledVector(axis, -toTgt.dot(axis));
-        if (pe.lengthSq() < 1e-9 || pt.lengthSq() < 1e-9) continue;
-        let ang = pe.angleTo(pt);
-        const cross = new THREE.Vector3().crossVectors(pe, pt);
-        if (cross.dot(axis) < 0) ang = -ang;
-        ang = Math.max(-0.5, Math.min(0.5, ang));
-        const lim = limits(j.name);
-        j.deg = Math.max(lim[0], Math.min(lim[1], j.deg + ang * R2D));
-        applyAngles();
-        endTip.getWorldPosition(end);
+  wrap.hidden = false;
+  history.forEach(item => {
+    const li = document.createElement("li");
+    const act = item.action || "step";
+    let detail = "";
+    if (act === "monitor") {
+      const warn = (item.warnings || []).join("; ");
+      detail = item.step ? ` ${item.step}: ${warn || "ok"}` : (warn ? ` ${warn}` : " ok");
+      li.className = item.needs_adjustment ? "hist-warn" : "hist-ok";
+    } else if (act === "go" && item.targets) {
+      const parts = Object.entries(item.targets).map(([k, v]) => `${k.replace("shoulder_", "").replace("_flex", "")}:${v}`);
+      detail = ` (${parts.join(", ")})`;
+      if (item.status && item.status.warnings && item.status.warnings.length) {
+        detail += ` ⚠ ${item.status.warnings.join("; ")}`;
+        li.className = "hist-warn";
       }
+    } else if (act === "pick" || act === "place") {
+      detail = ` (${item.x}, ${item.y}) mm`;
+    } else if (act === "move_ee" && item.xyz_mm) {
+      detail = ` -> (${item.xyz_mm.join(", ")}) mm`;
+    } else if (act === "replay" && item.name) {
+      detail = ` "${item.name}"`;
     }
+    li.textContent = `${act}${detail}${item.dry_run ? " [dry]" : ""}`;
+    list.appendChild(li);
+  });
+}
+function renderPlan(d) {
+  const c = d.compiled || {};
+  const valid = Boolean(c.valid);
+  $("vp-summary").textContent = c.summary || (c.has_clarify ? "Clarification needed" : "Plan");
+  $("vp-summary").classList.toggle("muted", !c.summary);
+  setBadge($("vp-valid"), valid ? "valid" : (c.has_clarify ? "clarify" : "invalid"), valid ? "ok" : (c.has_clarify ? "warn" : "bad"));
+  if (d.elapsed_s != null) {
+    $("vp-elapsed").hidden = false;
+    setBadge($("vp-elapsed"), `${d.elapsed_s}s`, "");
+  } else {
+    $("vp-elapsed").hidden = true;
+  }
+  if (d.homography_source) {
+    $("vp-source").hidden = false;
+    setBadge($("vp-source"), d.homography_source, "");
+  } else {
+    $("vp-source").hidden = true;
   }
 
-  const jogLast = { t: 0 };
-  const prevDeg = {};
-  function liveJog() {
-    const now = performance.now();
-    if (now - jogLast.t < 60) return;
-    const dt = Math.min(0.5, (now - jogLast.t) / 1000);
-    jogLast.t = now;
-    const step = 45 * dt; // deg per tick, eases toward the solved pose
-    const targets = {};
-    joints.forEach(j => {
-      const liveVal = window.arm && window.arm.live ? window.arm.live[j.name] : null;
-      const prev = prevDeg[j.name] != null ? prevDeg[j.name] : (liveVal != null ? liveVal : j.deg);
-      const next = Math.max(prev - step, Math.min(prev + step, j.deg));
-      prevDeg[j.name] = next;
-      targets[j.name] = Math.round(next * 100) / 100;
+  const stepsEl = $("vp-steps");
+  stepsEl.textContent = "";
+  (c.steps || []).forEach((st, i) => {
+    const row = document.createElement("div");
+    row.className = "vstep" + (st.tool === "clarify" ? " vstep-clarify" : "");
+
+    const idx = document.createElement("span");
+    idx.className = "vstep-idx";
+    idx.textContent = String(i + 1);
+    row.appendChild(idx);
+
+    const tool = document.createElement("span");
+    tool.className = "vstep-tool";
+    tool.textContent = st.tool || "step";
+    row.appendChild(tool);
+
+    const lbl = document.createElement("span");
+    lbl.className = "vstep-label";
+    if (st.tool === "run_replay") lbl.textContent = st.name || "";
+    else if (st.tool === "clarify") lbl.textContent = st.question || "";
+    else lbl.textContent = st.label || "";
+    row.appendChild(lbl);
+
+    const coords = document.createElement("span");
+    coords.className = "vstep-coords mono";
+    const parts = [];
+    if (Array.isArray(st.xy_mm)) parts.push(`(${st.xy_mm[0]}, ${st.xy_mm[1]}) mm`);
+    if (Array.isArray(st.px)) parts.push(`[${st.px[0]}, ${st.px[1]} px]`);
+    if (st.ik_preview && st.ik_preview.pitch_used_deg != null) parts.push(`pitch ${st.ik_preview.pitch_used_deg}°`);
+    coords.textContent = parts.join("  ");
+    row.appendChild(coords);
+
+    const badge = document.createElement("span");
+    if (st.tool === "clarify") setBadge(badge, "ask", "warn");
+    else if (st.valid) setBadge(badge, "ok", "ok");
+    else setBadge(badge, st.error || "invalid", "bad");
+    row.appendChild(badge);
+
+    stepsEl.appendChild(row);
+  });
+
+  const targetsWrap = $("vp-targets-wrap");
+  const targetsEl = $("vp-targets");
+  targetsEl.textContent = "";
+  const targetsList = c.targets || [];
+  if (targetsList.length) {
+    targetsWrap.hidden = false;
+    targetsList.forEach(t => {
+      const b = document.createElement("span");
+      const xy = Array.isArray(t.xy_mm) ? ` (${t.xy_mm[0]}, ${t.xy_mm[1]}) mm` : "";
+      setBadge(b, `${t.label || "target"}${xy}`, "");
+      targetsEl.appendChild(b);
     });
-    fetch('/api/jog', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ targets }) }).catch(() => {});
+  } else {
+    targetsWrap.hidden = true;
   }
 
-  let dragging = false, pinned = false;
-  const ray = new THREE.Raycaster();
-  const ndc = new THREE.Vector2();
-  const plane = new THREE.Plane();
-  const dragPoint = new THREE.Vector3();
+  $("vp-raw").textContent = JSON.stringify(c, null, 2);
+  $("vp-raw-details").hidden = false;
+  $("vision-exec-dry").disabled = !valid;
+  $("vision-exec-live").disabled = !valid;
 
-  function setNDC(e) {
-    const r = canvas.getBoundingClientRect();
-    ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  // Show the clarification response box when the planner asks a question.
+  const clarifyWrap = $("vision-clarify-wrap");
+  if (c.has_clarify) {
+    const q = (c.steps || []).find(s => s.tool === "clarify");
+    $("vision-clarify-q").textContent = q ? (q.question || "") : "";
+    clarifyWrap.hidden = false;
+  } else {
+    clarifyWrap.hidden = true;
   }
-
-  canvas.addEventListener('pointerdown', (e) => {
-    setNDC(e); ray.setFromCamera(ndc, camera);
-    if (ray.intersectObject(target, true).length) {
-      dragging = true; controls.enabled = false;
-      canvas.setPointerCapture(e.pointerId);
-      statusEl.textContent = 'dragging target';
-    }
-  });
-  canvas.addEventListener('pointermove', (e) => {
-    if (!dragging) return;
-    setNDC(e); ray.setFromCamera(ndc, camera);
-    plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()), target.position);
-    if (ray.ray.intersectPlane(plane, dragPoint)) {
-      const base = pan.getWorldPosition(new THREE.Vector3());
-      const delta = dragPoint.clone().sub(base);
-      let d = delta.length();
-      if (d > REACH) { delta.multiplyScalar(REACH / d); d = REACH; }
-      if (d < MIN_REACH) {
-        if (d < 1e-6) { delta.set(0, 0, MIN_REACH); }
-        else { delta.multiplyScalar(MIN_REACH / d); }
-      }
-      dragPoint.copy(base).add(delta);
-      target.position.copy(dragPoint);
-      solveIK(target.position);
-      const tip = endTip.getWorldPosition(new THREE.Vector3());
-      if (tip.distanceTo(target.position) > 0.025) {
-        target.position.copy(tip);
-        statusEl.textContent = 'reach limit';
-      } else {
-        statusEl.textContent = joints.map(j => Math.round(j.deg) + '°').join('  ');
-      }
-      if ($('live3d').checked) liveJog();
-    }
-  });
-  function endDrag() { if (dragging) { dragging = false; controls.enabled = true; statusEl.textContent = $('live3d').checked ? 'following' : 'pose ready'; if (!$('live3d').checked) pinned = true; } }
-  canvas.addEventListener('pointerup', endDrag);
-  canvas.addEventListener('pointercancel', endDrag);
-
-  $('apply3d').addEventListener('click', () => {
-    const targets = {};
-    joints.forEach(j => { targets[j.name] = Math.round(j.deg * 100) / 100; });
-    fetch('/api/go', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ targets, duration: 1.5 }) }).catch(() => {});
-    pinned = false;
-    statusEl.textContent = 'applied';
-  });
-  $('sync3d').addEventListener('click', () => { pinned = false; dragging = false; syncFromLive(); statusEl.textContent = 'synced'; });
-  $('live3d').addEventListener('change', () => { for (const k in prevDeg) delete prevDeg[k]; });
-
-  let lastW = 0, lastH = 0;
-  function fit() {
-    const w = canvas.clientWidth || canvas.width || 1000;
-    const h = canvas.clientHeight || canvas.height || 560;
-    if (w !== lastW || h !== lastH) {
-      lastW = w; lastH = h;
-      renderer.setSize(w, h, false);
-      camera.aspect = w / h; camera.updateProjectionMatrix();
-    }
-  }
-  window.addEventListener('resize', fit);
-
-  function tick() {
-    fit();
-    if (!dragging && !pinned) syncFromLive();
-    controls.update();
-    renderer.render(scene, camera);
-    requestAnimationFrame(tick);
-  }
-  tick();
-  window.arm3dReady = true;
-} catch (e) {
-  window.arm3dError = e.message;
-  errBox.textContent = '3D failed to load: ' + e.message;
 }
+async function refreshVision(refreshFrame = true) {
+  if (refreshFrame) $("vision-frame").src = visionFrameUrl();
+  try {
+    const r = await fetch("/api/vision/status");
+    const s = await r.json();
+    const cam = s.camera || {};
+    setBadge($("vb-camera"), `camera: ${cam.mode || "?"}`, cam.mode === "live" ? "ok" : "warn");
+    setBadge($("vb-calib"), cam.calibrated ? `calibrated (${cam.reproj_error_mm ?? 0} mm)` : "uncalibrated", cam.calibrated ? "ok" : "warn");
+    setBadge($("vb-vlm"), `vlm: ${s.vlm_online ? "online" : "offline"}`, s.vlm_online ? "ok" : "bad");
+    if (s.running) setStatus("executing...", "work");
+    else if (s.error) setStatus("error: " + s.error, "err");
+    if (!s.running && Array.isArray(s.last_history) && s.last_history.length) {
+      renderHistory(s.last_history);
+    }
+    return s;
+  } catch (e) {
+    setBadge($("vb-camera"), "vision offline", "bad");
+    return null;
+  }
+}
+document.querySelectorAll(".vchip").forEach(btn => {
+  btn.addEventListener("click", () => {
+    $("vision-prompt").value = btn.textContent;
+    $("vision-prompt").focus();
+  });
+});
+$("vision-prompt").addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    $("vision-plan").click();
+  }
+});
+$("vision-refresh").addEventListener("click", () => refreshVision(true));
+$("vision-grid").addEventListener("change", () => { $("vision-frame").src = visionFrameUrl(); });
+$("vision-overlay").addEventListener("change", () => { $("vision-frame").src = visionFrameUrl(); });
+$("vision-calibrate").addEventListener("click", async () => {
+  const btn = $("vision-calibrate");
+  btn.disabled = true;
+  setStatus("calibrating ArUco...", "work");
+  try {
+    const r = await fetch("/api/vision/calibrate", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const d = await r.json();
+    setStatus(r.ok ? `calibrated (reproj=${d.reproj_error_mm} mm)` : `calibration failed: ${d.error}`, r.ok ? "ok" : "err");
+  } catch (e) {
+    setStatus("calibration request failed: " + e.message, "err");
+  } finally {
+    btn.disabled = false;
+    refreshVision(true);
+  }
+});
+$("vision-frame").addEventListener("click", async (e) => {
+  const img = $("vision-frame");
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height || !img.naturalWidth) return;
+  const u = (e.clientX - rect.left) * (img.naturalWidth / rect.width);
+  const v = (e.clientY - rect.top) * (img.naturalHeight / rect.height);
+  const r = await fetch("/api/vision/pixel_to_mm", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ u, v }),
+  });
+  const d = await r.json();
+  $("vision-click-mm").textContent = r.ok
+    ? `(${u.toFixed(0)}, ${v.toFixed(0)}) px -> (${d.x_mm}, ${d.y_mm}) mm [${d.source}]`
+    : (d.error || "projection error");
+});
+$("vision-plan").addEventListener("click", async () => {
+  const instruction = $("vision-prompt").value.trim();
+  if (!instruction) return;
+  const btn = $("vision-plan");
+  btn.disabled = true;
+  btn.textContent = "Planning…";
+  $("vision-exec-dry").disabled = true;
+  $("vision-exec-live").disabled = true;
+  renderHistory([]);
+  setStatus("Planning with Qwen3-VL…", "work");
+  try {
+    const r = await fetch("/api/vision/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instruction }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      setStatus("plan failed: " + (d.error || r.status), "err");
+      return;
+    }
+    renderPlan(d);
+    const valid = Boolean(d.compiled && d.compiled.valid);
+    setStatus(valid ? `Planned in ${d.elapsed_s}s — ready to execute` : `Planned in ${d.elapsed_s}s (${d.compiled && d.compiled.has_clarify ? "clarification needed" : "invalid plan"})`, valid ? "ok" : "err");
+    $("vision-frame").src = visionFrameUrl();
+  } catch (e) {
+    setStatus("plan request failed: " + e.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Plan (VLM)";
+  }
+});
+$("vision-clarify-send").addEventListener("click", async () => {
+  const response = $("vision-clarify-a").value.trim();
+  if (!response) return;
+  setStatus("Re-planning with your answer…", "work");
+  try {
+    const r = await fetch("/api/vision/clarify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      setStatus("clarify failed: " + (d.error || r.status), "err");
+      return;
+    }
+    renderPlan(d);
+    $("vision-clarify-a").value = "";
+    const valid = Boolean(d.compiled && d.compiled.valid);
+    setStatus(valid
+      ? `Re-planned in ${d.elapsed_s}s — ready to execute`
+      : `Re-planned (${d.compiled && d.compiled.has_clarify ? "still needs clarification" : "invalid"})`, valid ? "ok" : "warn");
+  } catch (e) {
+    setStatus("clarify request failed: " + e.message, "err");
+  }
+});
+async function pollVisionExec() {
+  if (visionPollTimer) clearInterval(visionPollTimer);
+  let failures = 0;
+  visionPollTimer = setInterval(async () => {
+    const s = await refreshVision(false);
+    if (!s) {
+      // A dropped status request does not mean the run finished.
+      if (++failures >= 6) setStatus("status unavailable; the run may still be active", "err");
+      return;
+    }
+    failures = 0;
+    if (!s.running) {
+      clearInterval(visionPollTimer);
+      visionPollTimer = null;
+      if (!s.error) setStatus("Done", "ok");
+      $("vision-frame").src = visionFrameUrl();
+    }
+  }, 500);
+}
+async function runVisionExec(dryRun) {
+  const verify = $("vision-verify").checked;
+  setStatus(dryRun ? "Running dry-run…" : "Executing on arm…", "work");
+  try {
+    const r = await fetch("/api/vision/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dry_run: dryRun, verify }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      setStatus(d.error || "execute failed", "err");
+      return;
+    }
+  } catch (e) {
+    setStatus("execute request failed: " + e.message, "err");
+    return;
+  }
+  pollVisionExec();
+}
+$("vision-exec-dry").addEventListener("click", () => runVisionExec(true));
+$("vision-exec-live").addEventListener("click", () => runVisionExec(false));
+$("vision-stop").addEventListener("click", async () => {
+  if (visionPollTimer) { clearInterval(visionPollTimer); visionPollTimer = null; }
+  await fetch("/api/vision/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  setStatus("stopped", "err");
+});
+setInterval(() => {
+  if (!$("tab-vision").hidden) refreshVision(false);
+}, 5000);
 </script>
+
 </body>
 </html>
 """
@@ -2476,7 +2631,7 @@ CONTROLLER_HTML = r"""<!doctype html>
         <tr><td>Right trigger</td><td>tap to toggle gripper open/closed (hold LB)</td></tr>
         <tr><td>LB (hold)</td><td>deadman — no motion is sent while released</td></tr>
         <tr><td>A</td><td>Home preset (LB + RB + A)</td></tr>
-        <tr><td>B</td><td>Move to Home, then release (hold LB)</td></tr>
+        <tr><td>B</td><td>Home, lower the gripper, then release (hold LB)</td></tr>
         <tr><td>X</td><td>Hold pose (hold LB)</td></tr>
         <tr><td>Y</td><td>Center the elbow at 0° (hold LB)</td></tr>
         <tr><td>Back / Start</td><td>Quit the teleop script</td></tr>
@@ -2555,6 +2710,71 @@ CONTROLLER_HTML = r"""<!doctype html>
 """
 
 
+VISION_LOCK = threading.Lock()
+VISION_STATE = {
+    "camera": None,
+    # The approved plan and the frame/VLM response it was made from.
+    "plan_frame": None,
+    "plan_live": False,
+    "plan_vlm": None,
+    "plan_h_src": "",
+    "last_instruction": "",
+    "last_compiled": None,
+    "last_history": [],
+    "running": False,
+    "error": None,
+}
+# Set by any stop / manual override; a running vision plan aborts before its next move.
+VISION_CANCEL = threading.Event()
+VLM_BASE_URL = os.environ.get("VLM_BASE_URL", "http://127.0.0.1:8080")
+VLM_CHAT_URL = f"{VLM_BASE_URL.rstrip('/')}/v1/chat/completions"
+
+
+def _get_camera_service():
+    with VISION_LOCK:
+        if VISION_STATE["camera"] is None:
+            VISION_STATE["camera"] = CameraService()
+        return VISION_STATE["camera"]
+
+
+def _vlm_online() -> bool:
+    try:
+        r = requests.get(f"{VLM_BASE_URL.rstrip('/')}/health", timeout=0.6)
+        return r.status_code == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _vision_status() -> dict:
+    cam = _get_camera_service().status()
+    vlm_online = _vlm_online()
+    with VISION_LOCK:
+        compiled = VISION_STATE["last_compiled"]
+        return {
+            "camera": cam,
+            "vlm_online": vlm_online,
+            "running": bool(VISION_STATE["running"]),
+            "error": VISION_STATE["error"],
+            "last_instruction": VISION_STATE["last_instruction"],
+            "last_plan": compiled,
+            "last_history": VISION_STATE["last_history"],
+        }
+
+
+def _vision_frame_jpeg(show_grid: bool = True, show_overlay: bool = True) -> bytes:
+    cam = _get_camera_service()
+    vis = cam.grab_frame()
+    with VISION_LOCK:
+        compiled = VISION_STATE["last_compiled"] if show_overlay else None
+    if show_grid:
+        H, _ = load_homography(vis.shape[1], vis.shape[0])
+        vis = draw_metric_grid(vis, H)
+    if compiled is not None:
+        vis = draw_overlay(vis, compiled)
+    ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    return buf.tobytes() if ok else b""
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ArmConsole/1.0"
 
@@ -2576,7 +2796,10 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+        if path in ("/", "/index.html"):
             body = INDEX_HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -2584,10 +2807,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path == "/api/state":
+        if path == "/api/state":
             self._send_json(get_state())
             return
-        if self.path == "/controller":
+        if path == "/controller":
             body = CONTROLLER_HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -2595,30 +2818,29 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path == "/api/pad":
+        if path == "/api/pad":
             self._send_json(get_pad_state())
             return
-        if self.path == "/api/telemetry":
+        if path == "/api/telemetry":
             self._send_json(get_telemetry())
             return
-        if self.path == "/api/replays":
+        if path == "/api/replays":
             self._send_json({"replays": get_replays(), "state": get_replay_status()})
             return
-        if self.path.startswith("/vendor/"):
-            rel = self.path[len("/vendor/"):]
-            if ".." in rel:
-                self._send_json({"error": "not found"}, 404)
-                return
-            fp = VENDOR_DIR / rel
-            if fp.is_file():
-                body = fp.read_bytes()
-                ctype = "application/javascript" if fp.suffix == ".js" else "application/octet-stream"
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+        if path == "/api/vision/status":
+            self._send_json(_vision_status())
+            return
+        if path == "/api/vision/frame.jpg":
+            show_grid = qs.get("grid", ["1"])[0] != "0"
+            show_overlay = qs.get("overlay", ["1"])[0] != "0"
+            body = _vision_frame_jpeg(show_grid=show_grid, show_overlay=show_overlay)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self._send_json({"error": "not found"}, 404)
 
     def do_POST(self):
@@ -2626,8 +2848,11 @@ class Handler(BaseHTTPRequestHandler):
         data = self._body()
         try:
             if self.path == "/api/safety/clear":
-                clear_safety()
-                self._send_json(get_state())
+                refused = clear_safety()
+                st = get_state()
+                if refused:
+                    st["error"] = "; ".join(f"{joint} stays off: {why}" for joint, why in refused.items())
+                self._send_json(st)
                 return
             if self.path == "/api/contact/clear":
                 clear_collision()
@@ -2659,6 +2884,142 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/replays/stop":
                 stop_motion()
                 self._send_json(get_state())
+                return
+            if self.path == "/api/vision/calibrate":
+                try:
+                    res = _get_camera_service().calibrate(persist=True)
+                except (ValueError, CameraOffline) as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                    return
+                self._send_json(res)
+                return
+            if self.path == "/api/vision/pixel_to_mm":
+                u = float(data.get("u", 0.0))
+                v = float(data.get("v", 0.0))
+                frame = _get_camera_service().grab_frame()
+                H, src = load_homography(frame.shape[1], frame.shape[0])
+                x_mm, y_mm = cam_pixel_to_table_mm(H, u, v)
+                self._send_json({"x_mm": x_mm, "y_mm": y_mm, "source": src})
+                return
+            if self.path == "/api/vision/plan":
+                instruction = str(data.get("instruction") or "").strip()
+                if not instruction:
+                    self._send_json({"error": "instruction is required"}, 400)
+                    return
+                cam = _get_camera_service()
+                frame = cam.grab_frame()
+                live = cam.mode == "live"
+                H, src = load_homography(frame.shape[1], frame.shape[0])
+                vlm_res = plan_from_image(frame, instruction, vlm_url=VLM_CHAT_URL)
+                compiled = compile_plan(vlm_res["plan"], frame.shape, H)
+                with VISION_LOCK:
+                    VISION_STATE.update({
+                        "plan_frame": frame,
+                        "plan_live": live,
+                        "plan_vlm": vlm_res,
+                        "plan_h_src": src,
+                        "last_instruction": instruction,
+                        "last_compiled": compiled,
+                        "error": None,
+                    })
+                self._send_json({"elapsed_s": vlm_res["elapsed_s"], "compiled": compiled, "homography_source": src})
+                return
+            if self.path == "/api/vision/clarify":
+                response = str(data.get("response") or "").strip()
+                if not response:
+                    self._send_json({"error": "response is required"}, 400)
+                    return
+                with VISION_LOCK:
+                    instruction = VISION_STATE["last_instruction"]
+                    frame = VISION_STATE["plan_frame"]
+                    compiled = VISION_STATE["last_compiled"]
+                if not instruction or frame is None or not (compiled or {}).get("has_clarify"):
+                    self._send_json({"error": "no clarification pending"}, 400)
+                    return
+                question = ""
+                for s in (compiled or {}).get("steps", []):
+                    if s.get("tool") == "clarify":
+                        question = str(s.get("question") or "")
+                        break
+                followup = (
+                    f'The planner previously asked: "{question}"\n'
+                    f'The user answered: "{response}"\n'
+                    "Re-plan now using the user's answer. Do not ask for clarification again."
+                )
+                H, src = load_homography(frame.shape[1], frame.shape[0])
+                vlm_res = plan_from_image(frame, instruction, vlm_url=VLM_CHAT_URL, followup=followup)
+                compiled = compile_plan(vlm_res["plan"], frame.shape, H)
+                with VISION_LOCK:
+                    VISION_STATE.update({"plan_vlm": vlm_res, "plan_h_src": src, "last_compiled": compiled, "error": None})
+                self._send_json({"elapsed_s": vlm_res["elapsed_s"], "compiled": compiled, "homography_source": src})
+                return
+            if self.path == "/api/vision/execute":
+                dry_run = bool(data.get("dry_run", True))
+                verify = bool(data.get("verify", False))
+                if not dry_run:
+                    err = connect()
+                    if err:
+                        self._send_json({"error": err}, 503)
+                        return
+                with VISION_LOCK:
+                    if VISION_STATE["running"]:
+                        self._send_json({"error": "vision execution already running"}, 409)
+                        return
+                    compiled = VISION_STATE["last_compiled"]
+                    if not compiled or not compiled.get("valid"):
+                        self._send_json({"error": "no valid compiled plan to execute"}, 400)
+                        return
+                    if not dry_run and not VISION_STATE["plan_live"]:
+                        self._send_json({"error": "plan was made from a synthetic frame (camera offline); re-plan with the live camera"}, 409)
+                        return
+                    instruction = VISION_STATE["last_instruction"]
+                    plan_frame = VISION_STATE["plan_frame"]
+                    plan_vlm = VISION_STATE["plan_vlm"]
+                    h_src = VISION_STATE["plan_h_src"]
+                    VISION_STATE.update({"running": True, "error": None, "last_history": []})
+                    VISION_CANCEL.clear()
+
+                def _worker():
+                    H, _ = load_homography(plan_frame.shape[1], plan_frame.shape[0])
+                    svc = _get_camera_service()
+                    # A live run must never localize or verify on the synthetic fallback frame.
+                    frame_provider = lambda: svc.grab_frame(require_live=not dry_run)  # noqa: E731
+                    arm_url = f"http://{HOST}:{PORT}"
+                    hist: list = []
+                    extra: dict = {}
+                    error = None
+                    try:
+                        if verify:
+                            res = execute_closed_loop(
+                                instruction, compiled, frame_provider, H,
+                                arm_url=arm_url, vlm_url=VLM_CHAT_URL, dry_run=dry_run,
+                                regrasp=True, cancel=VISION_CANCEL,
+                            )
+                            hist = res["history"]
+                            extra = {k: res[k] for k in ("verifications", "aborted", "abort_reason")}
+                            if res["aborted"]:
+                                error = f"aborted: {res['abort_reason']}"
+                        else:
+                            cam = {"frame_provider": frame_provider, "vlm_url": VLM_CHAT_URL, "H": H}
+                            hist = execute_plan(compiled, arm_url=arm_url, dry_run=dry_run, cam=cam, cancel=VISION_CANCEL)
+                    except Exception as exc:  # noqa: BLE001
+                        error = f"{type(exc).__name__}: {exc}"
+                    finally:
+                        with VISION_LOCK:
+                            VISION_STATE.update({"running": False, "error": error, "last_history": hist})
+                    try:
+                        save_run_log(instruction, plan_frame, plan_vlm, compiled, hist, h_src,
+                                     extra={**extra, "dry_run": dry_run, "error": error})
+                    except OSError as exc:
+                        print(f"[vision] failed to save run log: {exc}", flush=True)
+
+                threading.Thread(target=_worker, daemon=True).start()
+                self._send_json({"ok": True, "dry_run": dry_run, "verify": verify})
+                return
+            if self.path == "/api/vision/stop":
+                VISION_CANCEL.set()
+                stop_motion()
+                self._send_json({"ok": True})
                 return
             if self.path in (
                 "/api/go", "/api/jog", "/api/hold", "/api/relax", "/api/stop", "/api/home",
@@ -2729,6 +3090,7 @@ class Handler(BaseHTTPRequestHandler):
                     # stale goal. Hold first, which stages the present pose.
                     self._send_json({"error": "torque off; press Hold"}, 409)
                     return
+                VISION_CANCEL.set()  # manual control overrides a running vision plan
                 move_state["stop"] = True
                 replay_state["stop"] = True
                 with robot_lock:
@@ -2748,15 +3110,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(get_state())
                 return
             if self.path == "/api/hold":
+                VISION_CANCEL.set()
                 hold_pose(robot)
                 torque_on = True
                 self._send_json(get_state())
                 return
             if self.path == "/api/relax":
+                VISION_CANCEL.set()
                 release_arm()
                 self._send_json(get_state())
                 return
             if self.path == "/api/stop":
+                VISION_CANCEL.set()
                 move_state["stop"] = True
                 replay_state["stop"] = True
                 self._send_json(get_state())
@@ -2771,8 +3136,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     connect()
-    threading.Thread(target=safety_loop, daemon=True, name="safety").start()
-    threading.Thread(target=collision_loop, daemon=True, name="contact").start()
+    threading.Thread(target=guard_loop, daemon=True, name="guard").start()
+    if COLLISION_ENABLED:
+        threading.Thread(target=collision_loop, daemon=True, name="contact").start()
     threading.Thread(target=pad_loop, daemon=True, name="pad").start()
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"Follower console listening on http://{HOST}:{PORT}", flush=True)

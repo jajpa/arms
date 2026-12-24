@@ -496,7 +496,7 @@ def run(args) -> int:
                 else:
                     print("\nHome, then release.")
                     if not args.dry_run:
-                        send(lambda: console.action("/api/relax", timeout=12.0), "Release")
+                        send(lambda: console.action("/api/relax", timeout=20.0), "Release")
             if "hold" in pad_state.pressed:
                 pad_state.pressed.discard("hold")
                 if not pad_state.deadman:

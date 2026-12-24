@@ -1,6 +1,6 @@
 # Xbox controller
 
-Drive the follower arm with an Xbox pad instead of the sliders or the 3D view.
+Drive the follower arm with an Xbox pad instead of the sliders.
 The controller process (`scripts/xbox_teleop.py`) reads the pad through Linux
 evdev and sends absolute joint targets to the web console; all console-side
 clamping and safety logic still applies.
@@ -95,14 +95,14 @@ Options:
 | Right trigger | tap to toggle gripper open/closed (hold LB) |
 | LB (hold) | deadman — no motion is sent while released |
 | A | Home preset (LB + RB + A) |
-| B | Move to Home, then release (hold LB) |
+| B | Home, lower the gripper, then release (hold LB) |
 | X | Hold pose (hold LB) |
 | Y | Center the elbow at 0° (hold LB) |
 | Back / Start | quit |
 
 Sign conventions live in `STICK_MAP` in `scripts/xbox_teleop.py`. If a stick
-moves a joint the wrong way, flip its sign there. The `signs` block in
-`config/arm.json` is for the 3D view only.
+moves a joint the wrong way, flip its sign there, not in `config/arm.json`: its
+`signs` belong to the arm model.
 
 ## Safety model
 

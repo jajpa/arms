@@ -13,4 +13,10 @@ fi
 # shellcheck disable=SC1091
 source "$VENV/bin/activate"
 
+# Every Python in this venv, lerobot-* commands included, reaches the motors
+# through the motor guard.
+if ! compgen -G "$VENV/lib/python*/site-packages/motor_guard.pth" >/dev/null; then
+  (cd "$ARMS_ROOT" && python -m motor_guard install) >&2
+fi
+
 export HF_LEROBOT_HOME="${HF_LEROBOT_HOME:-$HOME/.cache/huggingface/lerobot}"
