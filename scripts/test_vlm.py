@@ -98,7 +98,7 @@ def draw_overlay(img: np.ndarray, objects: list[dict], out_path: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Smoke-test local Qwen3-VL-8B llama-server grounding.")
-    parser.add_argument("--url", default="http://127.0.0.1:8080/v1/chat/completions", help="OpenAI-compatible chat completions URL")
+    parser.add_argument("--url", default="http://127.0.0.1:8081/v1/chat/completions", help="OpenAI-compatible chat completions URL")
     parser.add_argument("--image", type=Path, default=None, help="Optional input image path (defaults to synthetic 1280x720 desk)")
     parser.add_argument("--prompt", default=DEFAULT_PROMPT, help="Prompt sent to the VLM")
     parser.add_argument("--out", type=Path, default=LOGS_DIR / "test_overlay.jpg", help="Output overlay image path")

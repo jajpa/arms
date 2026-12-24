@@ -2726,7 +2726,7 @@ VISION_STATE = {
 }
 # Set by any stop / manual override; a running vision plan aborts before its next move.
 VISION_CANCEL = threading.Event()
-VLM_BASE_URL = os.environ.get("VLM_BASE_URL", "http://127.0.0.1:8080")
+VLM_BASE_URL = os.environ.get("VLM_BASE_URL", "http://127.0.0.1:8081")
 VLM_CHAT_URL = f"{VLM_BASE_URL.rstrip('/')}/v1/chat/completions"
 
 

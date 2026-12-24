@@ -123,7 +123,7 @@ def _build_system_prompt(replay_names: list[str]) -> str:
 def plan_from_image(
     img: np.ndarray,
     instruction: str,
-    vlm_url: str = "http://127.0.0.1:8080/v1/chat/completions",
+    vlm_url: str = "http://127.0.0.1:8081/v1/chat/completions",
     timeout: int = 120,
     followup: str | None = None,
 ) -> dict:
@@ -383,7 +383,7 @@ def execute_plan(
 def verify_step(
     img_after: np.ndarray,
     step: dict,
-    vlm_url: str = "http://127.0.0.1:8080/v1/chat/completions",
+    vlm_url: str = "http://127.0.0.1:8081/v1/chat/completions",
     timeout: int = 120,
     object_label: str | None = None,
     H: np.ndarray | None = None,
@@ -648,7 +648,7 @@ def detect_long_axis_deg(frame: np.ndarray, bbox_norm: list, H: np.ndarray):
 def localize_object(
     img: np.ndarray,
     label: str,
-    vlm_url: str = "http://127.0.0.1:8080/v1/chat/completions",
+    vlm_url: str = "http://127.0.0.1:8081/v1/chat/completions",
     timeout: int = 120,
 ) -> dict:
     """Re-observe a single object while the gripper hovers above it.
@@ -923,7 +923,7 @@ def execute_closed_loop(
     frame_provider,
     H: np.ndarray,
     arm_url: str = "http://127.0.0.1:8765",
-    vlm_url: str = "http://127.0.0.1:8080/v1/chat/completions",
+    vlm_url: str = "http://127.0.0.1:8081/v1/chat/completions",
     dry_run: bool = True,
     max_retries: int = 2,
     regrasp: bool = False,
@@ -1028,7 +1028,7 @@ def run_closed_loop(
     instruction: str,
     frame_provider,
     arm_url: str = "http://127.0.0.1:8765",
-    vlm_url: str = "http://127.0.0.1:8080/v1/chat/completions",
+    vlm_url: str = "http://127.0.0.1:8081/v1/chat/completions",
     dry_run: bool = True,
     max_retries: int = 2,
     H: np.ndarray | None = None,
@@ -1205,7 +1205,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Plain-language VLM planner for the SO-101 arm.")
     parser.add_argument("--prompt", help="Plain-language instruction")
     parser.add_argument("--image", type=Path, default=None, help="Input image path (defaults to synthetic 1280x720 desk)")
-    parser.add_argument("--vlm-url", default="http://127.0.0.1:8080/v1/chat/completions")
+    parser.add_argument("--vlm-url", default="http://127.0.0.1:8081/v1/chat/completions")
     parser.add_argument("--arm-url", default="http://127.0.0.1:8765")
     parser.add_argument("--execute", action="store_true", help="Send approved commands to live arm_webapp.py")
     parser.add_argument("--yes", action="store_true", help="Skip interactive confirmation when --execute is set")

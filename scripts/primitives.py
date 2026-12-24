@@ -59,6 +59,8 @@ RAISED_ELBOW_DEG = 80.0
 RAISED_WRIST_DEG = 16.0
 # Gripper height kept at Home while an object is held (see home()).
 CARRY_MIN_Z_MM = 60.0
+# Largest wrist_flex at the observe pose while an object is held (see observe()).
+CARRY_OBSERVE_WRIST_DEG = 75.0
 SETTLE_S = 0.3
 # Consecutive over-limit load reads (~0.15 s each) that count as pushing on an obstacle.
 CONTACT_POLLS = 3
@@ -666,11 +668,15 @@ class ArmPrimitives:
         gripper back over the base (`observe_pose`). Jaws keep their state.
 
         Routed through Home so the arm never swings from a table pose straight up
-        under the camera; leave with home(keep_gripper=True).
+        under the camera; leave with home(keep_gripper=True). A held object is pulled
+        back less: its rear end would come within 1 cm of the arm's base.
         """
         self.home(keep_gripper=True)
         self._record("observe", duration=duration)
-        return self.move_joints(dict(self.dims["observe_pose"]), duration=duration, wait=True)
+        pose = dict(self.dims["observe_pose"])
+        if self.held is not None:
+            pose["wrist_flex"] = min(float(pose["wrist_flex"]), CARRY_OBSERVE_WRIST_DEG)
+        return self.move_joints(pose, duration=duration, wait=True)
 
     def safe_release(self) -> dict:
         """Move to Home, wait for moving=False, then release (AGENTS.md).
