@@ -270,7 +270,7 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: n
     all_valid = True
     has_clarify = False
 
-    raw_steps = plan.get("steps") or []
+    raw_steps = _drop_hover_before_pick(plan.get("steps") or [])
     if not raw_steps:
         all_valid = False
 
@@ -337,6 +337,20 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: n
         "targets": compiled_targets,
         "steps": compiled_steps,
     }
+
+
+def _drop_hover_before_pick(steps: list[dict]) -> list[dict]:
+    """Leave out a hover directly followed by a pick of the same object.
+
+    The pick hovers over the object itself, and with the camera it first moves out of
+    the view to locate the object again, so the arm would make the trip twice.
+    """
+    def redundant(step: dict, following: dict) -> bool:
+        return (step.get("tool") == "hover" and following.get("tool") == "pick"
+                and (step.get("point") == following.get("point")
+                     or bool(step.get("label")) and step.get("label") == following.get("label")))
+
+    return [s for s, following in zip(steps, [*steps[1:], {}]) if not redundant(s, following)]
 
 
 def _picked_footprint(plan: dict, pick: dict, frame: np.ndarray, H: np.ndarray) -> dict | None:

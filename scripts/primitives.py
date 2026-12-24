@@ -42,8 +42,11 @@ NEAR_LIMIT_DEG = 3.0
 # the ramp ends. Cap the ramp rate and let the servo settle onto the final goal
 # before reading the achieved pose back.
 MAX_JOINT_SPEED_DEG_S = 40.0
-# Largest per-axis correction _descend applies for the steady-state error measured at hover.
+# Largest sideways and downward correction for the measured tip error (see _descend).
 MAX_SAG_CORRECTION_MM = 15.0
+# Largest upward correction. The arm droops 5-18 mm on the way down and up to 33 mm when it
+# lifts at 250 mm reach; aiming too high is safe, too low presses on the table.
+MAX_SAG_LIFT_MM = 40.0
 # _descend pauses this far above the final target to measure the error in free air.
 PRE_CONTACT_MM = 8.0
 # _descend repeats its last move once when it ends further than this from the target height.
@@ -542,9 +545,11 @@ class ArmPrimitives:
         or a held object, into the table. So the tip error is measured from the live
         joints at the hover, where the arm already is, then at stops every
         DESCEND_STEP_MM and twice PRE_CONTACT_MM above the target. Each move carries the
-        latest correction, capped at MAX_SAG_CORRECTION_MM per axis. A last check at the
-        bottom repeats the move once when the height is still off, so that a held object
-        is set down rather than dropped.
+        latest correction, capped at MAX_SAG_LIFT_MM upwards and MAX_SAG_CORRECTION_MM
+        otherwise. If the upward cap is reached just above the target, the arm droops more
+        than can be corrected: it lifts again and MotionAborted is raised rather than going
+        down too low. A last check at the bottom repeats the move once when the height is
+        still off, so that a held object is set down rather than dropped.
         """
         pre_z = z_tip + PRE_CONTACT_MM
         steps = max(1, math.ceil((z_hover - pre_z) / DESCEND_STEP_MM))
@@ -554,6 +559,10 @@ class ArmPrimitives:
         for z in [*levels, pre_z]:
             self._corrected_move(tx, ty, z, pitch_deg, roll, gripper)
         self._record("sag_correction", mm=[round(c, 2) for c in self._corr])
+        if self._corr[2] >= MAX_SAG_LIFT_MM:
+            self._ascend(tx, ty, z_tip, z_hover, pitch_deg, roll)
+            raise MotionAborted(f"the arm droops more than the {MAX_SAG_LIFT_MM:.0f} mm that can be corrected; "
+                                "lifted again instead of going down")
         for _ in range(2):
             sol, off = self._corrected_move(tx, ty, z_tip, pitch_deg, roll, gripper)
             if self.dry_run or abs(off) <= HEIGHT_TOL_MM:
@@ -583,9 +592,12 @@ class ArmPrimitives:
 
     def _measure_error(self, tx: float, ty: float, z: float) -> float:
         """Add the live tip error to the correction; return the height error (mm)."""
+        if self.dry_run:
+            return 0.0  # nothing moves, so the live pose says nothing about this target
         fk = self.current_pose_mm()
-        self._corr = [max(-MAX_SAG_CORRECTION_MM, min(MAX_SAG_CORRECTION_MM, k + c - a))
-                      for k, c, a in zip(self._corr, (tx, ty, z), (fk["x"], fk["y"], fk["z"]))]
+        caps = (MAX_SAG_CORRECTION_MM, MAX_SAG_CORRECTION_MM, MAX_SAG_LIFT_MM)
+        self._corr = [max(-MAX_SAG_CORRECTION_MM, min(cap, k + c - a))
+                      for cap, k, c, a in zip(caps, self._corr, (tx, ty, z), (fk["x"], fk["y"], fk["z"]))]
         return fk["z"] - z
 
     def place(
