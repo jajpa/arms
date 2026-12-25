@@ -47,7 +47,9 @@ def find_objects(frame: np.ndarray, H: np.ndarray) -> list[dict]:
         b = [int((v - o) * PX_PER_MM) for v, o in ((my + MARKER_HALF_MM, y0), (mx + MARKER_HALF_MM, x0))]
         cv2.rectangle(mask, a, b, 0, -1)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((21, 21), np.uint8))
+    # Closing up to the border of the picture would stretch an object near it out to the border.
+    mask = cv2.copyMakeBorder(mask, 21, 21, 21, 21, cv2.BORDER_CONSTANT, value=0)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((21, 21), np.uint8))[21:-21, 21:-21].copy()
     found = []
     for blob in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
         if cv2.contourArea(blob) < MIN_AREA_MM2 * PX_PER_MM**2:

@@ -61,9 +61,15 @@ GRIP_SPEED_PCT_S = 40.0
 SQUEEZE_SPEED_PCT_S = 15.0
 SQUEEZE_PCT = 25.0  # load to squeeze a small object to: firm enough, gentler than a normal grip
 # Fingertips squeezed together that stay this far apart in the gripper camera's picture
-# hold something. Measured: 13-30 px empty, 49-63 px around a 17 mm object. Before the
-# squeeze, empty tips that drag on the mat stay up to 44 px apart.
-HELD_GAP_PX = 40.0
+# hold something. Measured: 6-14 px empty, 34-44 px around a 17 mm object, 28 px when only
+# its narrow head is held. What shows between the tips does not tell: an object left on the
+# mat shows there too.
+HELD_GAP_PX = 20.0
+# A wide object can hide the fingertips from the camera. It also stops the jaws well open
+# and keeps pushing back (29 % open at 10 % load around a 34 mm box); empty jaws close
+# to about 0 % and show less than 5 %.
+HELD_OPEN_PCT = 15.0
+HELD_OPEN_LOAD_PCT = 8.0
 # The elbow-centering step before a big shoulder_lift drop keeps the gripper this high.
 ELBOW_CENTER_MIN_Z_MM = 40.0
 # From a folded pose (shoulder_lift below this) the gripper is raised to this elbow/wrist
@@ -71,6 +77,11 @@ ELBOW_CENTER_MIN_Z_MM = 40.0
 FOLDED_LIFT_DEG = -70.0
 RAISED_ELBOW_DEG = 80.0
 RAISED_WRIST_DEG = 16.0
+# Folding back Home from a pose with the gripper this far (mm) out from the shoulder: the
+# shoulder's average speed (deg/s), at any motion_duration_scale. At 40 deg/s it peaks at
+# 28 % from 250 mm (21 cm out, tilted) and at 36 % from 320 mm (29 cm out).
+FAR_LEVER_MM = 290.0
+FAR_FOLD_SPEED_DEG_S = 25.0
 # Gripper height kept at Home while an object is held (see home()).
 CARRY_MIN_Z_MM = 60.0
 # Largest wrist_flex at the observe pose while an object is held (see observe()).
@@ -529,11 +540,14 @@ class ArmPrimitives:
     def is_holding(self) -> tuple[bool, float, float | None]:
         """Whether something is between the squeezed jaws, the settled load, and the fingertip gap.
 
-        A small or light object barely loads the soft fins. When the load is low, the
-        gripper camera decides by the gap; without its picture the load alone does.
+        A small or light object barely loads the soft fins. When the load is low, jaws
+        stopped well open tell, and else the gripper camera decides by the gap; without
+        its picture the object counts as not held.
         """
         load = self._settled_load()
         if load >= float(self.dims["gripper_hold_load_pct"]):
+            return True, load, None
+        if load >= HELD_OPEN_LOAD_PCT and self.live_joints()["gripper"] >= HELD_OPEN_PCT:
             return True, load, None
         gap = self.fingertip_gap()
         return gap is not None and gap >= HELD_GAP_PX, load, gap
@@ -599,8 +613,9 @@ class ArmPrimitives:
         self._descend(path)
         holding = self.close_gripper_force_limited(close_val=close_val, squeeze_pct=squeeze_pct)["holding"]
         self._follow(path[::-1], lifting=True)
-        if holding and not self.dry_run:
-            # The object can slip out during the lift; the load drops and the tips meet when it does.
+        if not self.dry_run:
+            # The object can slip out during the lift, and on the mat the tips may drag
+            # apart, so the reading up here decides.
             holding, load, gap = self.is_holding()
             self._record("hold_check", holding=holding, load_pct=load, gap_px=gap)
         self.held = {"width_mm": width_mm, "closing_deg": g["closing_deg"]}
@@ -712,6 +727,16 @@ class ArmPrimitives:
         self._follow(path[::-1], lifting=True)
         return {"grasp_plan": g}
 
+    def _fold_seconds(self, cur: dict[str, float], lift: float) -> float:
+        """Least move duration for folding the shoulder from `cur` back to `lift`."""
+        pose = forward_kinematics(cur, signs=self.signs, dims=self.dims)
+        shoulder = pose["joints_xyz"]["shoulder_lift"]
+        if math.hypot(pose["x"] - shoulder[0], pose["y"] - shoulder[1]) <= FAR_LEVER_MM:
+            return 0.0
+        # _send_go multiplies durations by this scale; the limit holds without it.
+        scale = float(self.dims["motion_duration_scale"])
+        return abs(cur["shoulder_lift"] - lift) / FAR_FOLD_SPEED_DEG_S / scale
+
     def home(self, duration: float = 2.0, keep_gripper: bool = False) -> dict:
         """Move to the Home preset from config/arm.json and wait until idle.
 
@@ -732,10 +757,12 @@ class ArmPrimitives:
                 pose["elbow_flex"] -= 1.0
             home_pose["elbow_flex"] = round(pose["elbow_flex"], 2)
         self._record("home", duration=duration, keep_gripper=keep_gripper, elbow_flex=home_pose.get("elbow_flex"))
-        if self.live_joints().get("shoulder_lift", 0.0) > FOLDED_LIFT_DEG:
+        cur = self.live_joints()
+        if cur.get("shoulder_lift", 0.0) > FOLDED_LIFT_DEG:
             # The way out in reverse (_unfold): fold up high, then lower over the base.
             self.move_joints({"shoulder_lift": home_pose["shoulder_lift"], "wrist_flex": RAISED_WRIST_DEG,
-                              "elbow_flex": min(float(home_pose["elbow_flex"]), RAISED_ELBOW_DEG)}, duration=duration)
+                              "elbow_flex": min(float(home_pose["elbow_flex"]), RAISED_ELBOW_DEG)},
+                             duration=max(duration, self._fold_seconds(cur, home_pose["shoulder_lift"])))
         return self.move_joints(home_pose, duration=duration, wait=True)
 
     def observe(self, duration: float = 1.5) -> dict:

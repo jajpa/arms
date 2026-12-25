@@ -364,7 +364,11 @@ webcam. If `flash.sh` does not find the board, hold **BOOT** while plugging it i
 After a pick it also tells whether a small or light object is held, by how far apart it
 keeps the closed fingertips. Without the camera only the gripper load decides, and such
 an object counts as missed. `HELD_GAP_PX` (`scripts/primitives.py`) depends on where the
-camera sits: check it after moving the mount.
+camera sits: check it after moving the mount. It cannot tell for an object as green as the
+fins, which counts as missed even while it is held.
+
+The smooth fins do not hold small, rounded objects well: a 15 mm wide toy duck kept popping
+out when picked up 29 cm away.
 
 ## Motor guard
 

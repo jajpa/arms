@@ -332,10 +332,6 @@ def draw_metric_grid(frame: np.ndarray, H: np.ndarray, step_mm: float = 20.0) ->
     return vis
 
 
-# Closed empty fingertips are about 18 px apart or more; less means that something green fills the gap.
-MIN_TIP_GAP_PX = 12.0
-
-
 class CameraOffline(RuntimeError):
     """No live camera frame is available (only the synthetic fallback)."""
 
@@ -524,8 +520,8 @@ def fingertip_gap_px(frame: np.ndarray) -> float | None:
     An object between the tips keeps them apart, whatever is in the background. None when
     the tips cannot be told from what is around them.
     """
-    b, g, r = (c.astype(np.int16) for c in cv2.split(cv2.GaussianBlur(frame, (5, 5), 0)))
-    green = (g - r > 12) & (g - b > 4)
+    b, g, r = (c.astype(np.float32) for c in cv2.split(cv2.GaussianBlur(frame, (5, 5), 0)))
+    green = (g > 1.05 * r) & (g > b)  # ratios, because the fins are often in shadow
     gaps = []
     for y in TIP_ROWS:
         cols = np.flatnonzero(green[y, TIP_COLS[0]:TIP_COLS[1]])
@@ -533,8 +529,7 @@ def fingertip_gap_px(frame: np.ndarray) -> float | None:
             gaps.append(int(np.diff(cols).max()))
     if len(gaps) < len(TIP_ROWS) / 2:
         return None
-    gap = float(np.median(gaps))
-    return gap if gap >= MIN_TIP_GAP_PX else None
+    return float(np.median(gaps))
 
 
 def run_selftest() -> int:
