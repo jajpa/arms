@@ -25,7 +25,7 @@
             "wrist_flex": 96.0,
             "wrist_roll": 0.09
         },
-        "aim_correction": {"zero_mm": [178.6, 6.9], "overshoot": 0.065},
+        "aim_offset_mm": [1.4, -1.8],
         "motion_duration_scale": 0.5
     },
     "signs": {

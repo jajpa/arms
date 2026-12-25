@@ -53,9 +53,11 @@ DEFAULT_DIMS = {
     "grasp_clearance_mm": 8.0,
     # Every arm move's duration is multiplied by this (2 = half speed while testing).
     "motion_duration_scale": 1.0,
-    # Landing error of the arm against the camera: it grows by `overshoot` mm per mm
-    # away from `zero_mm`.
-    "aim_correction": {"zero_mm": [0.0, 0.0], "overshoot": 0.0},
+    # Where the arm ends up beside where it is sent, seen by the overhead camera (x, y).
+    "aim_offset_mm": [0.0, 0.0],
+    # A placed object seen further than this from its target is picked up again and moved.
+    # The arm repeats to about 2 mm, so a smaller value only shuffles the object around.
+    "place_precision_mm": 2.5,
     # Body-joint load (%) that, held for a few reads during a move, means the arm is
     # (free-air moves at 2x duration peak at 25%)
     # pressing on something; the move is stopped (ArmPrimitives._wait_watching_load).

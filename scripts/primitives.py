@@ -466,13 +466,17 @@ class ArmPrimitives:
         except Exception:  # noqa: BLE001
             return None
 
-    def close_gripper_force_limited(self, threshold_pct: float | None = None, close_val: float | None = None) -> dict:
+    def close_gripper_force_limited(self, threshold_pct: float | None = None, close_val: float | None = None,
+                                    squeeze_pct: float | None = None) -> dict:
         """Close in one motion until the gripper load reaches `threshold_pct`.
 
         A stiff object stops the jaws on the way. The soft fins bend around others and
         meet with little load, so once closed the settled load tells whether anything is
         held (`gripper_hold_load_pct`; jaws that meet empty read only friction). If so
         they squeeze on until the threshold; empty jaws are not pressed together.
+
+        Thin or light objects barely load the fins and read as empty. With `squeeze_pct`
+        the jaws squeeze on in any case, up to that load.
         """
         threshold = float(self.dims["gripper_load_threshold_pct"]) if threshold_pct is None else float(threshold_pct)
         if close_val is None:
@@ -488,10 +492,10 @@ class ArmPrimitives:
         stopped_at = self._get("/api/state").get("load_stop_pct")
         holding, load = self.is_holding()
         closed_load = load
-        if holding and stopped_at is None:
+        if (holding or squeeze_pct is not None) and stopped_at is None:
             end = self.limits["gripper"][0]
             self._send_go({"gripper": end}, duration=(close_val - end) / SQUEEZE_SPEED_PCT_S, wait=True,
-                          stop_load_pct=threshold)
+                          stop_load_pct=threshold if squeeze_pct is None else squeeze_pct)
             stopped_at = self._get("/api/state").get("load_stop_pct")
             holding, load = self.is_holding()
         live_pos = round(self.live_joints()["gripper"], 2)
@@ -511,12 +515,11 @@ class ArmPrimitives:
     def _aim(self, x: float, y: float) -> tuple[float, float]:
         """Where to send the TCP so that it ends up at (x, y) as the overhead camera sees it.
 
-        Placed objects land too far out, in proportion to the distance from a point near
-        the base (`aim_correction`, fitted to logged targets and landings).
+        The arm ends up a constant `aim_offset_mm` beside where it is sent (measured from
+        logged targets and landings of low objects, which the camera sees undistorted).
         """
-        c = self.dims["aim_correction"]
-        cx, cy = c["zero_mm"]
-        return x - c["overshoot"] * (x - cx), y - c["overshoot"] * (y - cy)
+        dx, dy = self.dims["aim_offset_mm"]
+        return x - dx, y - dy
 
     def pick(
         self,
@@ -529,6 +532,7 @@ class ArmPrimitives:
         close_val: float | None = None,
         width_mm: float | None = None,
         closing_axis_deg: float | None = None,
+        squeeze_pct: float | None = None,
     ) -> dict:
         """Pick the object centred at (x, y): hover open -> descend -> force-limited close -> lift.
 
@@ -536,6 +540,9 @@ class ArmPrimitives:
         to `closing_axis_deg` when given) and, unless `open_val` is given, the jaws
         open only to `width_mm + 2 * grasp_clearance_mm`. Unknown width: they open
         as far as the gripper allows.
+
+        With `squeeze_pct` (see close_gripper_force_limited) the load does not decide
+        whether the object is held: it is treated as held, and the caller has to look.
         """
         if z_grasp is None:
             z_grasp = float(self.dims["grasp_z_mm"])
@@ -564,13 +571,15 @@ class ArmPrimitives:
         path = self._vertical_path(tx, ty, z_hover, z_tip, pitch_deg, roll)
         self._go_above(path, gripper=open_val)
         self._descend(path)
-        holding = self.close_gripper_force_limited(close_val=close_val)["holding"]
+        holding = self.close_gripper_force_limited(close_val=close_val, squeeze_pct=squeeze_pct)["holding"]
         self._follow(path[::-1], lifting=True)
         if holding and not self.dry_run:
             # The object can slip out during the lift; the load drops when it does.
             holding, load = self.is_holding()
             self._record("hold_check", holding=holding, load_pct=load)
-        self.held = {"width_mm": width_mm, "closing_deg": g["closing_deg"]} if holding else None
+        self.held = {"width_mm": width_mm, "closing_deg": g["closing_deg"]}
+        if not holding and squeeze_pct is None:
+            self.held = None
         return {"holding": holding, "grasp_plan": g}
 
     def _vertical_path(self, tx: float, ty: float, z_top: float, z_low: float, pitch_deg: float,

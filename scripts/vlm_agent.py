@@ -27,6 +27,7 @@ from kinematics import (  # noqa: E402
     load_limits,
     load_signs,
 )
+from placement import correct_placement, find_objects  # noqa: E402
 from primitives import ArmPrimitives  # noqa: E402
 from test_vlm import make_synthetic_desk, strip_code_fences  # noqa: E402
 
@@ -462,6 +463,8 @@ def execute_plan(
 
     `cam` enables edge-grasp pick steps: {"frame_provider": callable, "vlm_url": str,
     "H": 3x3 homography}. Without it, pick falls back to the center-point primitive.
+    With `cam`, a placed object is looked at from above afterwards and moved again when it
+    missed its target (correct_placement).
     `cancel` aborts the sequence (MotionAborted) before its next move once set.
     """
     if compiled.get("has_clarify"):
@@ -478,6 +481,9 @@ def execute_plan(
     # Always end at Home; the jaws stay as they are so a held object is not crushed.
     if not compiled["steps"] or compiled["steps"][-1]["tool"] != "home":
         arm.home(keep_gripper=True)
+    if cam is not None and not dry_run and [s["tool"] for s in compiled["steps"]].count("place") == 1:
+        step = next(s for s in compiled["steps"] if s["tool"] == "place")
+        correct_placement(arm, tuple(step["xy_mm"]), cam["frame_provider"], cam["H"])
     return arm.history
 
 
@@ -652,51 +658,33 @@ def bbox_to_table_mm(bbox_2d: list, img_shape: tuple[int, ...], H: np.ndarray) -
 
 
 def measure_footprint(frame: np.ndarray, bbox_norm: list, H: np.ndarray) -> dict | None:
-    """Measure an object's table footprint by segmenting it from the white mat.
+    """Measure the table footprint of the object a VLM box points at.
 
-    The VLM box only says roughly where the object is; its quad is unreliable for
-    size and rotation, and an axis-aligned box of a 45-degree object is square.
-    Inside the padded box, pixels that are dark or saturated (not white paper) form
-    the object; its largest blob is mapped through the homography and fitted with a
-    minimum-area rectangle in table mm. Returns geometry like `points_to_table_mm`
-    (source "segment"), or None when no clean blob is found.
+    The VLM box only says roughly where the object is; its quad is unreliable for size
+    and rotation. The object itself is found by its colour or darkness against the mat
+    (find_objects). Returns geometry like `points_to_table_mm` (source "segment"), or
+    None when nothing is found around the box.
     """
     h, w = frame.shape[:2]
-    x1, y1, x2, y2 = [float(v) for v in bbox_norm]
-    px1, py1 = int(x1 / 1000.0 * w), int(y1 / 1000.0 * h)
-    px2, py2 = int(x2 / 1000.0 * w), int(y2 / 1000.0 * h)
-    pad = max(20, (px2 - px1) // 4, (py2 - py1) // 4)
-    ox, oy = max(0, px1 - pad), max(0, py1 - pad)
-    crop = frame[oy:min(h, py2 + pad), ox:min(w, px2 + pad)]
-    if crop.size == 0:
+    x1, y1, x2, y2 = [float(v) / 1000.0 for v in bbox_norm]
+    px = np.array([[x1 * w, y1 * h, 1.0], [x2 * w, y1 * h, 1.0], [x2 * w, y2 * h, 1.0], [x1 * w, y2 * h, 1.0]])
+    mm = px @ H.T
+    mm = mm[:, :2] / mm[:, 2:3]
+    low, high = mm.min(axis=0) - BOX_SLACK_MM, mm.max(axis=0) + BOX_SLACK_MM
+    center = mm.mean(axis=0)
+    near = [o for o in find_objects(frame, H) if np.all(low <= o["xy"]) and np.all(o["xy"] <= high)]
+    if not near:
         return None
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    mask = ((hsv[..., 2] < 110) | (hsv[..., 1] > 70)).astype(np.uint8) * 255
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    if not contours:
-        return None
-    blob = max(contours, key=cv2.contourArea)
-    bx, by, bw, bh = cv2.boundingRect(blob)
-    ch, cw = mask.shape
-    if bx <= 1 or by <= 1 or bx + bw >= cw - 1 or by + bh >= ch - 1:
-        return None  # blob runs off the crop: the mat edge, a marker or the arm, not the object
-    pts_px = blob.reshape(-1, 2).astype(np.float64) + np.array([ox, oy], dtype=np.float64)
-    ph = np.column_stack([pts_px, np.ones(len(pts_px))]) @ H.T
-    pts_mm = (ph[:, :2] / ph[:, 2:3]).astype(np.float32)
-    (cx, cy), (rw, rh), ang = cv2.minAreaRect(pts_mm)
-    length, span = (rw, rh) if rw >= rh else (rh, rw)
-    long_deg = ang if rw >= rh else ang + 90.0
-    long_deg = round(long_deg % 180.0, 2)
-    corners = cv2.boxPoints(((cx, cy), (rw, rh), ang)).tolist()
+    obj = min(near, key=lambda o: math.dist(o["xy"], center))
+    (cx, cy), length, span, axis = obj["xy"], obj["length"], obj["width"], obj["axis"]
+    corners = cv2.boxPoints(((cx, cy), (length, span), axis)).tolist()
     return {
         "corners_mm": [[round(float(a), 2), round(float(b), 2)] for a, b in corners],
-        "center_mm": [round(float(cx), 2), round(float(cy), 2)],
-        "length_mm": round(float(length), 2),
-        "span_mm": round(float(span), 2),
-        "long_axis_deg": long_deg,
-        "short_axis_deg": round((long_deg + 90.0) % 180.0, 2),
+        "center_mm": [round(cx, 2), round(cy, 2)],
+        "length_mm": round(length, 2),
+        "span_mm": round(span, 2),
+        "long_axis_deg": round(axis % 180.0, 2),
+        "short_axis_deg": round((axis + 90.0) % 180.0, 2),
         "source": "segment",
     }
 
@@ -807,6 +795,7 @@ def localize_object(
     }
 
 
+BOX_SLACK_MM = 10.0  # a measured object may lie this far outside the VLM's box
 MAX_PLAUSIBLE_SPAN_MM = 80.0  # a grippable object is narrower than this across its grasp axis
 MAX_RECENTER_MM = 25.0  # a re-localized center must stay near the plan/hover center
 ELONGATED_RATIO = 1.3  # length/span above which the jaws close across the short axis
