@@ -152,8 +152,8 @@ def check_rules():
     # A flicker does not hide a stall; a real pause restarts the clock.
     assert first(load=70.0, dip_at=(0.5, 0.7)) == ("load", 1.0)
     assert first(load=70.0, dip_at=(0.5, 1.0)) == ("load", 2.0)
-    assert first(temp=40.0) is None
-    assert first(temp=41.0) == ("temperature", 0.4)
+    assert first(temp=50.0) is None
+    assert first(temp=51.0) == ("temperature", 0.4)
     watch = MotorWatch(lim)
     for i in range(100):  # wrong reads come alone or in short runs
         assert watch.judge(i / 10, 0.0, 55.0 if i % 10 < 4 else 34.0) is None
@@ -183,7 +183,7 @@ def run():
     from .server import GuardServer
 
     check_rules()
-    print("ok  rules: 50% for 1.0 s, above 40 C, flicker, bad readings")
+    print("ok  rules: 50% for 1.0 s, above 50 C, flicker, bad readings")
 
     limits = load_limits()
     assert limits == Limits(motors=limits.motors), "config/motor_guard.json differs from the agreed limits"
@@ -299,14 +299,14 @@ def run():
         back_on("elbow_flex")
         print("ok  a torque cut also freezes the joints that are still travelling")
 
-        lift.mem[TEMPERATURE] = 41
+        lift.mem[TEMPERATURE] = 51
         took = wait_for(lambda: lift.mem[TORQUE] == 0, 2, "the overheat torque-off")
         assert "shoulder_lift" in client.clear(server=server_path)["refused"]
         assert refused(bus.enable_torque, "shoulder_lift", text="torque off")
-        lift.mem[TEMPERATURE] = 38
+        lift.mem[TEMPERATURE] = 48
         time.sleep(0.3)
         assert client.clear(server=server_path)["cleared"] == ["shoulder_lift"]
-        print(f"ok  41 C cuts the torque in {took:.2f} s; clearing is refused until it cools")
+        print(f"ok  51 C cuts the torque in {took:.2f} s; clearing is refused until it cools")
 
         assert refused(bus.write, "Operating_Mode", "wrist_flex", 1, text="position mode")
         assert refused(bus.set_baudrate, 115200, text="torque off before")
@@ -347,7 +347,7 @@ def run():
 
         bus.disconnect(disable_torque=False)
         wrist.mem[TEMPERATURE] = 30
-        roll.mem[TEMPERATURE] = 45
+        roll.mem[TEMPERATURE] = 55
         wait_for(lambda: roll.mem[TORQUE] == 0, 2, "torque-off with no app connected")
         client.clear(server=server_path)
         other.enable_torque("wrist_flex")

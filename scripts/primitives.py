@@ -42,9 +42,15 @@ NEAR_LIMIT_DEG = 3.0
 # the ramp ends. Cap the ramp rate and let the servo settle onto the final goal
 # before reading the achieved pose back.
 MAX_JOINT_SPEED_DEG_S = 40.0
+# Average speeds (deg/s, gripper % per second) that hold even when motion_duration_scale
+# speeds the arm up. The elbow reads 31 % load at 40 deg/s and 41 % at 60, and the arm
+# stops itself at contact_load_pct (40).
+LOADED_SPEED_LIMITS = {"elbow_flex": 50.0, "shoulder_lift": 60.0, "gripper": 50.0}
 # Straight-down paths: spacing of the waypoints, and the least time one way takes.
 PATH_STEP_MM = 5.0
 PATH_SECONDS = 2.0
+# Lifts do not run faster than this motion_duration_scale: at 0.5 the shoulder peaks at 47 %.
+MIN_LIFT_SCALE = 0.8
 # Speed of the jaws (% of their range per second): opening, closing, and squeezing an
 # object. Opening at 90 already peaks at 48 % load.
 OPEN_SPEED_PCT_S = 50.0
@@ -227,7 +233,12 @@ class ArmPrimitives:
             self._sim_joints.update(targets)
             self._sim_torque = True
             return self._record("go", targets=dict(targets), duration=duration)
-        duration = duration * float(self.dims["motion_duration_scale"])
+        scale = float(self.dims["motion_duration_scale"])
+        if set(targets) == {"gripper"}:
+            scale = max(1.0, scale)  # jaws in a hurry load up as if they held something
+        cur = self.live_joints()
+        duration = max(duration * scale, *(abs(targets[j] - cur[j]) / v for j, v in LOADED_SPEED_LIMITS.items()
+                                           if j in targets and j in cur), 0.0)
         body = {"targets": targets, "duration": duration}
         if stop_load_pct is not None:
             body["stop_load_pct"] = stop_load_pct
@@ -530,7 +541,7 @@ class ArmPrimitives:
         self._go_above(path, gripper=open_val)
         self._descend(path)
         holding = self.close_gripper_force_limited(close_val=close_val)["holding"]
-        self._follow(path[::-1])
+        self._follow(path[::-1], lifting=True)
         if holding and not self.dry_run:
             # The object can slip out during the lift; the load drops when it does.
             holding, load = self.is_holding()
@@ -573,7 +584,7 @@ class ArmPrimitives:
                 self.move_joints(path[0])
             raise
 
-    def _follow(self, path: list[dict[str, float]]) -> None:
+    def _follow(self, path: list[dict[str, float]], lifting: bool = False) -> None:
         """Follow joint waypoints in one motion; the console corrects droop on the way."""
         self._guard()
         if self.dry_run:
@@ -581,8 +592,11 @@ class ArmPrimitives:
             self._record("path", points=len(path), to=dict(path[-1]))
             return
         scale = float(self.dims["motion_duration_scale"])
+        if lifting:
+            scale = max(MIN_LIFT_SCALE, scale)
         self._post("/api/path", {"points": path, "duration": PATH_SECONDS * scale,
-                                 "max_speed_deg_s": MAX_JOINT_SPEED_DEG_S / scale})
+                                 "max_speed_deg_s": min(MAX_JOINT_SPEED_DEG_S / scale,
+                                                        LOADED_SPEED_LIMITS["shoulder_lift"])})
         entry = self._record("path", points=len(path), to=dict(path[-1]))
         entry["peak_load_pct"] = self._wait_watching_load(timeout=20.0 * max(1.0, scale))
         want = forward_kinematics(path[-1], signs=self.signs, dims=self.dims)
@@ -636,7 +650,7 @@ class ArmPrimitives:
             open_val = min(float(self.dims["gripper_open"]), open_val)
         self.open_gripper(value=open_val, duration=1.0)
         self.held = None
-        self._follow(path[::-1])
+        self._follow(path[::-1], lifting=True)
         return {"grasp_plan": g}
 
     def home(self, duration: float = 2.0, keep_gripper: bool = False) -> dict:

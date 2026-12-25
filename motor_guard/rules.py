@@ -22,7 +22,7 @@ class Limits:
     motors: dict[str, int] = field(default_factory=dict)
     load_limit_pct: float = 50.0
     load_seconds: float = 1.0
-    temperature_limit_c: float = 40.0
+    temperature_limit_c: float = 50.0
     alarm_seconds: float = 10.0
     # A stalled servo's load flickers: a dip shorter than this does not restart the timer.
     dip_seconds: float = 0.3
