@@ -471,6 +471,7 @@ Local timestamped backups under `.calibration/` are ignored by git.
 | `scripts/teleoperate.sh [robot-port] [teleop-port]` | Leader drives follower |
 | `scripts/recalibrate_joint.py --joint <name>` | Re-record one joint's range |
 | `scripts/arm_webapp.py` | Six-joint web console |
+| `scripts/swap_objects.py` | Exchange the places of the two objects on the mat (`--execute` to move; needs the console) |
 | `scripts/run-console.sh` | Start the console (venv + dialout) |
 | `scripts/servo_webapp.py` | Single-motor bench dashboard |
 | `scripts/follower_cli.py` | Terminal control |
