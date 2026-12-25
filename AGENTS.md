@@ -5,7 +5,7 @@
 `motor_guard/` is the protection layer between the motors and everything else:
 web apps, scripts, LLMs, agents. Its background process is the only thing that
 may open the servo serial port. It cuts the torque of any motor at 50% load for
-1 second or above 40 C (`config/motor_guard.json`). The user chose those limits.
+1 second or above 50 C (`config/motor_guard.json`). The user chose those limits.
 
 - NEVER open the servo port any other way: no `serial.Serial`, no other servo
   library, no other venv or container, no unpatched `rustypot`/LeRobot bus.

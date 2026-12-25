@@ -1,7 +1,7 @@
 {
     "load_limit_pct": 50.0,
     "load_seconds": 1.0,
-    "temperature_limit_c": 40.0,
+    "temperature_limit_c": 50.0,
     "alarm_seconds": 10.0,
     "motors": {
         "shoulder_pan": 1,

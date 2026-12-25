@@ -25,7 +25,7 @@
             "wrist_flex": 96.0,
             "wrist_roll": 0.09
         },
-        "motion_duration_scale": 1.0
+        "motion_duration_scale": 0.5
     },
     "signs": {
         "shoulder_pan": 1,

@@ -355,7 +355,7 @@ the app closes or crashes.
 | Situation | What the guard does |
 |---|---|
 | Load ≥ 50 % for 1 s (stall) | Torque off on that motor; the rest of the arm stops and holds |
-| Temperature above 40 °C | Torque off on that motor, until it has cooled |
+| Temperature above 50 °C | Torque off on that motor, until it has cooled |
 | Servo's own overheat / overcurrent alarm for 10 s | Torque off on that motor |
 | Load of a motor cannot be read | Refuses to drive it |
 | Guard is shut down | Torque off on every motor |
