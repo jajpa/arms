@@ -354,6 +354,8 @@ class CameraService:
     """
 
     REPROBE_S = 5.0  # minimum interval between /dev/video* probes while offline
+    FRESH_WAIT_S = 0.005  # a grab that took longer had to wait for a new frame
+    MAX_QUEUED = 16  # more than any V4L2 queue OpenCV asks for
 
     def __init__(self, device: int | str | None = None, width: int = 1280, height: int = 720):
         env_dev = os.environ.get("CAMERA_DEVICE")
@@ -421,9 +423,15 @@ class CameraService:
             if (self._cap is None or not self._cap.isOpened()) and time.monotonic() >= self._next_probe:
                 self._try_open()
             if self._cap is not None and self._cap.isOpened():
-                self._cap.grab()  # drop the frame queued since the last read
-                ok, frame = self._cap.read()
-                if ok and frame is not None:
+                # The driver keeps several frames queued since the last read, which may be
+                # hours old. Those return at once; the first one waited for is current.
+                for _ in range(self.MAX_QUEUED):
+                    asked = time.monotonic()
+                    ok = self._cap.grab()
+                    if not ok or time.monotonic() - asked > self.FRESH_WAIT_S:
+                        break
+                frame = self._cap.retrieve()[1] if ok else None
+                if frame is not None:
                     self.mode = "live"
                     return frame
                 self._cap.release()

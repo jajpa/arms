@@ -515,12 +515,11 @@ class ArmPrimitives:
     def _aim(self, x: float, y: float) -> tuple[float, float]:
         """Where to send the TCP so that it ends up at (x, y) as the overhead camera sees it.
 
-        Placed objects land too far out, in proportion to the distance from a point near
-        the base (`aim_correction`, fitted to logged targets and landings).
+        The arm ends up a constant `aim_offset_mm` beside where it is sent (measured from
+        logged targets and landings of low objects, which the camera sees undistorted).
         """
-        c = self.dims["aim_correction"]
-        cx, cy = c["zero_mm"]
-        return x - c["overshoot"] * (x - cx), y - c["overshoot"] * (y - cy)
+        dx, dy = self.dims["aim_offset_mm"]
+        return x - dx, y - dy
 
     def pick(
         self,
