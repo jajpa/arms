@@ -332,11 +332,16 @@ def draw_metric_grid(frame: np.ndarray, H: np.ndarray, step_mm: float = 20.0) ->
     return vis
 
 
+# Closed empty fingertips are about 18 px apart or more; less means that something green fills the gap.
+MIN_TIP_GAP_PX = 12.0
+
+
 class CameraOffline(RuntimeError):
     """No live camera frame is available (only the synthetic fallback)."""
 
 
 OVERHEAD_CAMERA_LABEL = "PhoneCam"  # card_label phonecam gives v4l2loopback
+GRIPPER_CAMERA_LABEL = "Gripper Camera"  # CONFIG_TUSB_PRODUCT in firmware/gripper_camera
 
 
 def _v4l2_name(path: str) -> str:
@@ -344,6 +349,10 @@ def _v4l2_name(path: str) -> str:
         return (Path("/sys/class/video4linux") / Path(path).name / "name").read_text().strip()
     except OSError:
         return ""
+
+
+def _video_devices() -> list[str]:
+    return sorted(glob.glob("/dev/video*"), key=lambda p: (len(p), p))
 
 
 class CameraService:
@@ -375,7 +384,7 @@ class CameraService:
     def _candidate_devices(self) -> list[int | str]:
         if self.requested_device is not None:
             return [self.requested_device]
-        paths = sorted(glob.glob("/dev/video*"), key=lambda p: (len(p), p))
+        paths = [p for p in _video_devices() if GRIPPER_CAMERA_LABEL not in _v4l2_name(p)]
         # The homography belongs to the overhead PhoneCam (v4l2loopback). When it
         # exists, never fall back to another webcam (e.g. a side-view USB camera):
         # its frames would be read through the wrong calibration.
@@ -465,6 +474,67 @@ class CameraService:
             if self._cap is not None:
                 self._cap.release()
                 self._cap = None
+
+
+class GripperCamera(CameraService):
+    """The camera on the gripper: a view of the grasp, without table calibration.
+
+    It is closed when nobody has asked for a picture for a while, because the board
+    gets hot while it streams.
+    """
+
+    IDLE_CLOSE_S = 5.0
+    DARK_FRAMES = 5  # the exposure settles during the first frames after opening
+
+    def __init__(self):
+        self._idle_timer: threading.Timer | None = None
+        super().__init__(width=640, height=480)
+
+    def _candidate_devices(self) -> list[int | str]:
+        return [p for p in _video_devices() if GRIPPER_CAMERA_LABEL in _v4l2_name(p)]
+
+    def _try_open(self) -> None:
+        super()._try_open()
+        if self._cap is not None:
+            for _ in range(self.DARK_FRAMES):
+                self._cap.grab()
+
+    def grab_frame(self, require_live: bool = True) -> np.ndarray:
+        try:
+            # The camera is mounted sideways: turn the picture so that the fingers point up.
+            return cv2.rotate(super().grab_frame(require_live=require_live), cv2.ROTATE_90_COUNTERCLOCKWISE)
+        finally:
+            with self._lock:
+                if self._idle_timer is not None:
+                    self._idle_timer.cancel()
+                self._idle_timer = threading.Timer(self.IDLE_CLOSE_S, self.release)
+                self._idle_timer.daemon = True
+                self._idle_timer.start()
+
+
+# Rows of the upright gripper picture that cross both fingertips, and the columns around
+# the place where they meet.
+TIP_ROWS = range(368, 384, 3)
+TIP_COLS = (200, 345)
+
+
+def fingertip_gap_px(frame: np.ndarray) -> float | None:
+    """Distance between the green fingertips in a gripper camera picture, jaws closed.
+
+    An object between the tips keeps them apart, whatever is in the background. None when
+    the tips cannot be told from what is around them.
+    """
+    b, g, r = (c.astype(np.int16) for c in cv2.split(cv2.GaussianBlur(frame, (5, 5), 0)))
+    green = (g - r > 12) & (g - b > 4)
+    gaps = []
+    for y in TIP_ROWS:
+        cols = np.flatnonzero(green[y, TIP_COLS[0]:TIP_COLS[1]])
+        if len(cols) > 1:
+            gaps.append(int(np.diff(cols).max()))
+    if len(gaps) < len(TIP_ROWS) / 2:
+        return None
+    gap = float(np.median(gaps))
+    return gap if gap >= MIN_TIP_GAP_PX else None
 
 
 def run_selftest() -> int:

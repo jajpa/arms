@@ -8,7 +8,7 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from primitives import ArmPrimitives
+from primitives import SQUEEZE_PCT, ArmPrimitives
 
 CAMERA_CONFIG = Path(__file__).resolve().parent.parent / "config" / "camera.json"
 MARKER_HALF_MM = 21.0  # printed square and a margin
@@ -17,7 +17,6 @@ PX_PER_MM = 4
 MIN_AREA_MM2 = 120.0
 COLOUR_DIFF = 6.0  # Lab chroma distance from the paper; shadows stay below it
 DARK_DIFF = 45.0  # Lab lightness below the paper, for black objects
-SQUEEZE_PCT = 25.0  # firm enough for a small object, gentler than a normal grip
 # A tall object looks further from the point below the camera than it stands, by up to
 # this share of the distance (4.7 % measured for a 5 cm stapler, 0 for 2.5 cm figures).
 MAX_PERSPECTIVE = 0.06

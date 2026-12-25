@@ -45,6 +45,7 @@ from motor_guard.rules import load_limits as guard_limits  # noqa: E402
 from camera import (  # noqa: E402
     CameraOffline,
     CameraService,
+    GripperCamera,
     draw_metric_grid,
     pixel_to_table_mm as cam_pixel_to_table_mm,
 )
@@ -1454,6 +1455,14 @@ INDEX_HTML = r"""<!doctype html>
           <img id="vision-frame" alt="Overhead workspace">
         </div>
         <div id="vision-click-mm" class="vision-caption mono">Click image to read table (X, Y) mm</div>
+        <div class="section-head" style="margin-top:16px">
+          <h2>Gripper camera</h2>
+          <label class="live-toggle" style="margin-left:auto"><input type="checkbox" id="gripper-live"> Live</label>
+        </div>
+        <div class="vision-frame-wrap" id="gripper-wrap" hidden>
+          <img id="gripper-frame" alt="View from the gripper" style="display:block; width:100%; height:auto">
+        </div>
+        <div id="gripper-note" class="vision-caption" hidden>Gripper camera is offline: check its USB cable.</div>
       </div>
 
       <div class="card">
@@ -2393,6 +2402,25 @@ async function refreshVision(refreshFrame = true) {
     return null;
   }
 }
+// The next picture is requested once the last one has arrived. Off or out of sight,
+// nothing is requested and the console closes the camera so that it cools down.
+let gripperTimer = null;
+function nextGripperFrame(delay) {
+  clearTimeout(gripperTimer);
+  gripperTimer = setTimeout(() => {
+    if (!$("gripper-live").checked) return;
+    if (document.hidden || $("gripper-live").offsetParent === null) return nextGripperFrame(500);
+    $("gripper-frame").src = `/api/vision/gripper.jpg?t=${Date.now()}`;
+  }, delay);
+}
+function showGripper(online) {
+  const on = $("gripper-live").checked;
+  $("gripper-wrap").hidden = !on || !online;
+  $("gripper-note").hidden = !on || online;
+}
+$("gripper-frame").addEventListener("load", () => { showGripper(true); nextGripperFrame(30); });
+$("gripper-frame").addEventListener("error", () => { showGripper(false); nextGripperFrame(2000); });
+$("gripper-live").addEventListener("change", () => { showGripper(true); nextGripperFrame(0); });
 document.querySelectorAll(".vchip").forEach(btn => {
   btn.addEventListener("click", () => {
     $("vision-prompt").value = btn.textContent;
@@ -2834,8 +2862,10 @@ CONTROLLER_HTML = r"""<!doctype html>
 
 
 VISION_LOCK = threading.Lock()
+GRIPPER_CAMERA_LOCK = threading.Lock()  # not VISION_LOCK: opening the camera takes over a second
 VISION_STATE = {
     "camera": None,
+    "gripper_camera": None,
     # The approved plan and the frame/VLM response it was made from.
     "plan_frame": None,
     "plan_live": False,
@@ -2859,6 +2889,15 @@ def _get_camera_service():
         if VISION_STATE["camera"] is None:
             VISION_STATE["camera"] = CameraService()
         return VISION_STATE["camera"]
+
+
+def _gripper_frame_jpeg() -> bytes:
+    with GRIPPER_CAMERA_LOCK:
+        if VISION_STATE["gripper_camera"] is None:
+            VISION_STATE["gripper_camera"] = GripperCamera()
+        cam = VISION_STATE["gripper_camera"]
+    ok, buf = cv2.imencode(".jpg", cam.grab_frame(), [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    return buf.tobytes() if ok else b""
 
 
 def _vlm_online() -> bool:
@@ -2963,6 +3002,19 @@ class Handler(BaseHTTPRequestHandler):
             show_overlay = qs.get("overlay", ["1"])[0] != "0"
             show_area = qs.get("area", ["0"])[0] == "1"
             body = _vision_frame_jpeg(show_grid=show_grid, show_overlay=show_overlay, show_area=show_area)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/vision/gripper.jpg":
+            try:
+                body = _gripper_frame_jpeg()
+            except CameraOffline:
+                self._send_json({"error": "the gripper camera is offline"}, 503)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Cache-Control", "no-store")

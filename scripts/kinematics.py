@@ -72,7 +72,8 @@ DEFAULT_DIMS = {
     # The jaws stop closing at this load. The motor guard cuts the torque at 50 % held for 1 s.
     "gripper_load_threshold_pct": 40.0,
     # Settled gripper load at or above which the jaws hold something. Position cannot
-    # tell: the soft fins wrap an object and let the tips close almost fully.
+    # tell: the soft fins wrap an object and let the tips close almost fully. Below it
+    # the gripper camera decides (ArmPrimitives.is_holding).
     "gripper_hold_load_pct": 12.0,
     # Place releases by opening this much beyond the holding position, slowly, instead
     # of snapping fully open. Unvalidated: live places drifted 18-67 mm, and whether

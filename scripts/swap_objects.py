@@ -18,8 +18,8 @@ import numpy as np
 import requests
 
 from kinematics import plan_grasp
-from placement import SQUEEZE_PCT, correct_placement, find_objects
-from primitives import ArmPrimitives
+from placement import correct_placement, find_objects
+from primitives import SQUEEZE_PCT, ArmPrimitives
 from vlm_agent import load_homography
 
 URL = "http://127.0.0.1:8765"

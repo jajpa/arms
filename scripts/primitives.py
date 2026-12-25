@@ -11,11 +11,13 @@ import threading
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arm_config import load_config, load_replays  # noqa: E402
+from camera import fingertip_gap_px  # noqa: E402
 from kinematics import (  # noqa: E402
     BODY_JOINTS,
     FIN_TIP_BELOW_TCP_MM,
@@ -57,6 +59,11 @@ MIN_LIFT_SCALE = 1.0
 OPEN_SPEED_PCT_S = 50.0
 GRIP_SPEED_PCT_S = 40.0
 SQUEEZE_SPEED_PCT_S = 15.0
+SQUEEZE_PCT = 25.0  # load to squeeze a small object to: firm enough, gentler than a normal grip
+# Fingertips squeezed together that stay this far apart in the gripper camera's picture
+# hold something. Measured: 13-30 px empty, 49-63 px around a 17 mm object. Before the
+# squeeze, empty tips that drag on the mat stay up to 44 px apart.
+HELD_GAP_PX = 40.0
 # The elbow-centering step before a big shoulder_lift drop keeps the gripper this high.
 ELBOW_CENTER_MIN_Z_MM = 40.0
 # From a folded pose (shoulder_lift below this) the gripper is raised to this elbow/wrist
@@ -471,12 +478,10 @@ class ArmPrimitives:
         """Close in one motion until the gripper load reaches `threshold_pct`.
 
         A stiff object stops the jaws on the way. The soft fins bend around others and
-        meet with little load, so once closed the settled load tells whether anything is
-        held (`gripper_hold_load_pct`; jaws that meet empty read only friction). If so
-        they squeeze on until the threshold; empty jaws are not pressed together.
-
-        Thin or light objects barely load the fins and read as empty. With `squeeze_pct`
-        the jaws squeeze on in any case, up to that load.
+        meet with little load, so once closed they squeeze on: until the threshold when
+        the load shows an object, else gently to SQUEEZE_PCT, as they may be empty or
+        around a light object. Only then can is_holding tell which. `squeeze_pct` sets
+        the load to squeeze to in any case.
         """
         threshold = float(self.dims["gripper_load_threshold_pct"]) if threshold_pct is None else float(threshold_pct)
         if close_val is None:
@@ -490,27 +495,48 @@ class ArmPrimitives:
         travel = max(0.0, self.live_joints()["gripper"] - close_val)
         self._send_go({"gripper": close_val}, duration=travel / GRIP_SPEED_PCT_S, wait=True, stop_load_pct=threshold)
         stopped_at = self._get("/api/state").get("load_stop_pct")
-        holding, load = self.is_holding()
-        closed_load = load
-        if (holding or squeeze_pct is not None) and stopped_at is None:
+        closed_load = self._settled_load()
+        if stopped_at is None:
+            if squeeze_pct is None:
+                loaded = closed_load >= float(self.dims["gripper_hold_load_pct"])
+                squeeze_pct = threshold if loaded else SQUEEZE_PCT
             end = self.limits["gripper"][0]
             self._send_go({"gripper": end}, duration=(close_val - end) / SQUEEZE_SPEED_PCT_S, wait=True,
-                          stop_load_pct=threshold if squeeze_pct is None else squeeze_pct)
+                          stop_load_pct=squeeze_pct)
             stopped_at = self._get("/api/state").get("load_stop_pct")
-            holding, load = self.is_holding()
+        holding, load, gap = self.is_holding()
         live_pos = round(self.live_joints()["gripper"], 2)
         self._record("close_force_limited", threshold_pct=threshold, stopped_at_pct=stopped_at,
-                     closed_load_pct=closed_load, load_pct=load, gripper_pos=live_pos, holding=holding)
+                     closed_load_pct=closed_load, load_pct=load, gap_px=gap, gripper_pos=live_pos, holding=holding)
         return {"gripper_pos": live_pos, "load_pct": load, "holding": holding}
 
-    def is_holding(self) -> tuple[bool, float]:
-        """Whether the settled gripper load says something is between the jaws."""
-        time.sleep(0.35)  # let the load settle after the last move
+    def fingertip_gap(self) -> float | None:
+        """Gap between the fingertips seen by the gripper camera; None when it cannot tell."""
+        resp = requests.get(f"{self.url}/api/vision/gripper.jpg", timeout=10.0)
+        if resp.status_code == 503:  # the camera is offline
+            return None
+        resp.raise_for_status()
+        return fingertip_gap_px(cv2.imdecode(np.frombuffer(resp.content, np.uint8), cv2.IMREAD_COLOR))
+
+    def _settled_load(self) -> float:
+        """Gripper load (%) once it has settled after the last move."""
+        time.sleep(0.35)
         reads = [v for v in (self.gripper_load_pct() for _ in range(3)) if v is not None]
         if not reads:
             raise MotionAborted("gripper load unreadable; cannot tell whether an object is held")
-        load = sorted(reads)[len(reads) // 2]
-        return load >= float(self.dims["gripper_hold_load_pct"]), load
+        return sorted(reads)[len(reads) // 2]
+
+    def is_holding(self) -> tuple[bool, float, float | None]:
+        """Whether something is between the squeezed jaws, the settled load, and the fingertip gap.
+
+        A small or light object barely loads the soft fins. When the load is low, the
+        gripper camera decides by the gap; without its picture the load alone does.
+        """
+        load = self._settled_load()
+        if load >= float(self.dims["gripper_hold_load_pct"]):
+            return True, load, None
+        gap = self.fingertip_gap()
+        return gap is not None and gap >= HELD_GAP_PX, load, gap
 
     def _aim(self, x: float, y: float) -> tuple[float, float]:
         """Where to send the TCP so that it ends up at (x, y) as the overhead camera sees it.
@@ -574,9 +600,9 @@ class ArmPrimitives:
         holding = self.close_gripper_force_limited(close_val=close_val, squeeze_pct=squeeze_pct)["holding"]
         self._follow(path[::-1], lifting=True)
         if holding and not self.dry_run:
-            # The object can slip out during the lift; the load drops when it does.
-            holding, load = self.is_holding()
-            self._record("hold_check", holding=holding, load_pct=load)
+            # The object can slip out during the lift; the load drops and the tips meet when it does.
+            holding, load, gap = self.is_holding()
+            self._record("hold_check", holding=holding, load_pct=load, gap_px=gap)
         self.held = {"width_mm": width_mm, "closing_deg": g["closing_deg"]}
         if not holding and squeeze_pct is None:
             self.held = None
