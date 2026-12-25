@@ -49,8 +49,9 @@ LOADED_SPEED_LIMITS = {"elbow_flex": 50.0, "shoulder_lift": 60.0, "gripper": 50.
 # Straight-down paths: spacing of the waypoints, and the least time one way takes.
 PATH_STEP_MM = 5.0
 PATH_SECONDS = 2.0
-# Lifts do not run faster than this motion_duration_scale: at 0.5 the shoulder peaks at 47 %.
-MIN_LIFT_SCALE = 0.8
+# Lifts do not run faster than this motion_duration_scale. From 25 cm out the shoulder
+# peaks at 47 % at 0.5 and touches contact_load_pct (40) at 0.8.
+MIN_LIFT_SCALE = 1.0
 # Speed of the jaws (% of their range per second): opening, closing, and squeezing an
 # object. Opening at 90 already peaks at 48 % load.
 OPEN_SPEED_PCT_S = 50.0
@@ -494,6 +495,16 @@ class ArmPrimitives:
         load = sorted(reads)[len(reads) // 2]
         return load >= float(self.dims["gripper_hold_load_pct"]), load
 
+    def _aim(self, x: float, y: float) -> tuple[float, float]:
+        """Where to send the TCP so that it ends up at (x, y) as the overhead camera sees it.
+
+        Placed objects land too far out, in proportion to the distance from a point near
+        the base (`aim_correction`, fitted to logged targets and landings).
+        """
+        c = self.dims["aim_correction"]
+        cx, cy = c["zero_mm"]
+        return x - c["overshoot"] * (x - cx), y - c["overshoot"] * (y - cy)
+
     def pick(
         self,
         x: float,
@@ -529,7 +540,7 @@ class ArmPrimitives:
             width_mm = float(self.dims["gripper_max_span_mm"]) - 2.0 * clearance
         if open_val is None:
             open_val = gripper_pct_for_gap(width_mm + 2.0 * clearance, self.dims)
-        g = plan_grasp(x, y, z_grasp + FIN_TIP_BELOW_TCP_MM, pitch_deg, closing_axis_deg=closing_axis_deg,
+        g = plan_grasp(*self._aim(x, y), z_grasp + FIN_TIP_BELOW_TCP_MM, pitch_deg, closing_axis_deg=closing_axis_deg,
                        limits=self.limits, signs=self.signs, dims=self.dims)
         tx, ty = g["tip_xy"]
         roll = g["roll_deg"]
@@ -628,7 +639,7 @@ class ArmPrimitives:
         if z_hover <= z_drop:
             raise ValueError(f"z_hover ({z_hover}) must be above z_drop ({z_drop})")
         closing = self.held["closing_deg"] if self.held is not None else None
-        g = plan_grasp(x, y, z_drop + FIN_TIP_BELOW_TCP_MM, pitch_deg, closing_axis_deg=closing,
+        g = plan_grasp(*self._aim(x, y), z_drop + FIN_TIP_BELOW_TCP_MM, pitch_deg, closing_axis_deg=closing,
                        limits=self.limits, signs=self.signs, dims=self.dims)
         tx, ty = g["tip_xy"]
         roll = g["roll_deg"]
