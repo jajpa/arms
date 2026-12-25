@@ -69,6 +69,9 @@ CARRY_MIN_Z_MM = 60.0
 # Largest wrist_flex at the observe pose while an object is held (see observe()).
 CARRY_OBSERVE_WRIST_DEG = 75.0
 SETTLE_S = 0.3
+# During a move: pause between load reads, and between looks at whether it has ended.
+LOAD_POLL_S = 0.1
+MOVE_POLL_S = 0.02
 # Consecutive over-limit load reads (~0.15 s each) that count as pushing on an obstacle.
 CONTACT_POLLS = 3
 
@@ -248,9 +251,17 @@ class ArmPrimitives:
         if wait:
             entry["peak_load_pct"] = self._wait_watching_load(timeout=max(10.0, duration + 10.0))
             if stop_load_pct is None:  # else it is meant to stop early
-                time.sleep(SETTLE_S)
-                entry["status"] = self._check_achieved(self._get("/api/state"), targets)
+                entry["status"] = self._await_arrival(targets)
         return res
+
+    def _await_arrival(self, targets: dict[str, float]) -> dict:
+        """The servos trail the end of a move: go on once they are there, at most SETTLE_S later."""
+        deadline = time.monotonic() + SETTLE_S
+        while True:
+            status = self._check_achieved(self._get("/api/state"), targets)
+            if all(abs(d) <= JOINT_TOL_DEG for d in status["deltas"].values()) or time.monotonic() >= deadline:
+                return status
+            time.sleep(MOVE_POLL_S)
 
     def _loads(self) -> dict[str, float]:
         """Absolute load (%) of every motor, gripper included."""
@@ -299,7 +310,9 @@ class ArmPrimitives:
                 if st.get("move_error"):
                     raise MotionAborted(st["move_error"])
                 return peaks
-            time.sleep(0.1)
+            next_loads = time.monotonic() + LOAD_POLL_S
+            while time.monotonic() < next_loads and self._get("/api/state").get("moving"):
+                time.sleep(MOVE_POLL_S)
         raise TimeoutError(f"arm did not become idle within {timeout:.1f}s")
 
     def move_joints(self, targets: dict[str, float], duration: float = 1.5, wait: bool = True) -> dict:
