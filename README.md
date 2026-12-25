@@ -253,6 +253,8 @@ Open **http://127.0.0.1:8765**.
   when the model chose them.
 - **Gripper camera** (Vision tab): tick **Live** for the view from the
   [gripper camera](#gripper-camera). Plans use the overhead camera.
+- **Side view** (Vision tab): tick **Live** for the Lenovo webcam beside the mat. It
+  shows heights, and is never used for plans.
 - **Hold / Release**: Hold energizes the arm where it is. Release goes Home, lowers
   the gripper to the table (`rest_pose` in `config/arm.json`) and then turns the
   torque off. If the arm cannot reach Home it keeps holding and says why.

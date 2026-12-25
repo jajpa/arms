@@ -46,6 +46,7 @@ from camera import (  # noqa: E402
     CameraOffline,
     CameraService,
     GripperCamera,
+    SideCamera,
     draw_metric_grid,
     pixel_to_table_mm as cam_pixel_to_table_mm,
 )
@@ -1463,6 +1464,14 @@ INDEX_HTML = r"""<!doctype html>
           <img id="gripper-frame" alt="View from the gripper" style="display:block; width:100%; height:auto">
         </div>
         <div id="gripper-note" class="vision-caption" hidden>Gripper camera is offline: check its USB cable.</div>
+        <div class="section-head" style="margin-top:16px">
+          <h2>Side view</h2>
+          <label class="live-toggle" style="margin-left:auto"><input type="checkbox" id="side-live"> Live</label>
+        </div>
+        <div class="vision-frame-wrap" id="side-wrap" hidden>
+          <img id="side-frame" alt="View from the side" style="display:block; width:100%; height:auto">
+        </div>
+        <div id="side-note" class="vision-caption" hidden>Side camera is offline: check its USB cable.</div>
       </div>
 
       <div class="card">
@@ -2404,23 +2413,27 @@ async function refreshVision(refreshFrame = true) {
 }
 // The next picture is requested once the last one has arrived. Off or out of sight,
 // nothing is requested and the console closes the camera so that it cools down.
-let gripperTimer = null;
-function nextGripperFrame(delay) {
-  clearTimeout(gripperTimer);
-  gripperTimer = setTimeout(() => {
-    if (!$("gripper-live").checked) return;
-    if (document.hidden || $("gripper-live").offsetParent === null) return nextGripperFrame(500);
-    $("gripper-frame").src = `/api/vision/gripper.jpg?t=${Date.now()}`;
-  }, delay);
+function liveView(name) {
+  const live = $(`${name}-live`), frame = $(`${name}-frame`);
+  let timer = null;
+  function next(delay) {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (!live.checked) return;
+      if (document.hidden || live.offsetParent === null) return next(500);
+      frame.src = `/api/vision/${name}.jpg?t=${Date.now()}`;
+    }, delay);
+  }
+  function show(online) {
+    $(`${name}-wrap`).hidden = !live.checked || !online;
+    $(`${name}-note`).hidden = !live.checked || online;
+  }
+  frame.addEventListener("load", () => { show(true); next(30); });
+  frame.addEventListener("error", () => { show(false); next(2000); });
+  live.addEventListener("change", () => { show(true); next(0); });
 }
-function showGripper(online) {
-  const on = $("gripper-live").checked;
-  $("gripper-wrap").hidden = !on || !online;
-  $("gripper-note").hidden = !on || online;
-}
-$("gripper-frame").addEventListener("load", () => { showGripper(true); nextGripperFrame(30); });
-$("gripper-frame").addEventListener("error", () => { showGripper(false); nextGripperFrame(2000); });
-$("gripper-live").addEventListener("change", () => { showGripper(true); nextGripperFrame(0); });
+liveView("gripper");
+liveView("side");
 document.querySelectorAll(".vchip").forEach(btn => {
   btn.addEventListener("click", () => {
     $("vision-prompt").value = btn.textContent;
@@ -2862,10 +2875,13 @@ CONTROLLER_HTML = r"""<!doctype html>
 
 
 VISION_LOCK = threading.Lock()
-GRIPPER_CAMERA_LOCK = threading.Lock()  # not VISION_LOCK: opening the camera takes over a second
+# The cameras that only give a view, by the name of their picture in /api/vision/.
+VIEW_CAMERAS = {"gripper": GripperCamera, "side": SideCamera}
+# Not VISION_LOCK: opening a camera takes over a second.
+VIEW_CAMERA_LOCKS = {name: threading.Lock() for name in VIEW_CAMERAS}
 VISION_STATE = {
     "camera": None,
-    "gripper_camera": None,
+    "view_cameras": {},
     # The approved plan and the frame/VLM response it was made from.
     "plan_frame": None,
     "plan_live": False,
@@ -2891,11 +2907,12 @@ def _get_camera_service():
         return VISION_STATE["camera"]
 
 
-def _gripper_frame_jpeg() -> bytes:
-    with GRIPPER_CAMERA_LOCK:
-        if VISION_STATE["gripper_camera"] is None:
-            VISION_STATE["gripper_camera"] = GripperCamera()
-        cam = VISION_STATE["gripper_camera"]
+def _view_frame_jpeg(name: str) -> bytes:
+    cams = VISION_STATE["view_cameras"]
+    with VIEW_CAMERA_LOCKS[name]:
+        if name not in cams:
+            cams[name] = VIEW_CAMERAS[name]()
+        cam = cams[name]
     ok, buf = cv2.imencode(".jpg", cam.grab_frame(), [int(cv2.IMWRITE_JPEG_QUALITY), 88])
     return buf.tobytes() if ok else b""
 
@@ -3009,11 +3026,12 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if path == "/api/vision/gripper.jpg":
+        view = path.removeprefix("/api/vision/").removesuffix(".jpg")
+        if view in VIEW_CAMERAS and path == f"/api/vision/{view}.jpg":
             try:
-                body = _gripper_frame_jpeg()
+                body = _view_frame_jpeg(view)
             except CameraOffline:
-                self._send_json({"error": "the gripper camera is offline"}, 503)
+                self._send_json({"error": f"the {view} camera is offline"}, 503)
                 return
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")

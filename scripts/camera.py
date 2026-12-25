@@ -338,6 +338,7 @@ class CameraOffline(RuntimeError):
 
 OVERHEAD_CAMERA_LABEL = "PhoneCam"  # card_label phonecam gives v4l2loopback
 GRIPPER_CAMERA_LABEL = "Gripper Camera"  # CONFIG_TUSB_PRODUCT in firmware/gripper_camera
+SIDE_CAMERA_LABEL = "Lenovo FHD"
 
 
 def _v4l2_name(path: str) -> str:
@@ -361,6 +362,7 @@ class CameraService:
     REPROBE_S = 5.0  # minimum interval between /dev/video* probes while offline
     FRESH_WAIT_S = 0.005  # a grab that took longer had to wait for a new frame
     MAX_QUEUED = 16  # more than any V4L2 queue OpenCV asks for
+    FOURCC: str | None = None  # pixel format to ask the camera for
 
     def __init__(self, device: int | str | None = None, width: int = 1280, height: int = 720):
         env_dev = os.environ.get("CAMERA_DEVICE")
@@ -380,10 +382,11 @@ class CameraService:
     def _candidate_devices(self) -> list[int | str]:
         if self.requested_device is not None:
             return [self.requested_device]
-        paths = [p for p in _video_devices() if GRIPPER_CAMERA_LABEL not in _v4l2_name(p)]
+        paths = [p for p in _video_devices()
+                 if not any(label in _v4l2_name(p) for label in (GRIPPER_CAMERA_LABEL, SIDE_CAMERA_LABEL))]
         # The homography belongs to the overhead PhoneCam (v4l2loopback). When it
-        # exists, never fall back to another webcam (e.g. a side-view USB camera):
-        # its frames would be read through the wrong calibration.
+        # exists, never fall back to another webcam: its frames would be read through
+        # the wrong calibration.
         overhead = [p for p in paths if OVERHEAD_CAMERA_LABEL in _v4l2_name(p)]
         return overhead or paths
 
@@ -391,6 +394,8 @@ class CameraService:
         for dev in self._candidate_devices():
             cap = cv2.VideoCapture(dev)
             if cap is not None and cap.isOpened():
+                if self.FOURCC is not None:
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.FOURCC))
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
                 cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
@@ -472,22 +477,23 @@ class CameraService:
                 self._cap = None
 
 
-class GripperCamera(CameraService):
-    """The camera on the gripper: a view of the grasp, without table calibration.
+class ViewCamera(CameraService):
+    """A camera found by its name that only gives a view, without table calibration.
 
-    It is closed when nobody has asked for a picture for a while, because the board
-    gets hot while it streams.
+    It is closed when nobody has asked for a picture for a while.
     """
 
+    LABEL: str
+    SIZE: tuple[int, int]
     IDLE_CLOSE_S = 5.0
     DARK_FRAMES = 5  # the exposure settles during the first frames after opening
 
     def __init__(self):
         self._idle_timer: threading.Timer | None = None
-        super().__init__(width=640, height=480)
+        super().__init__(width=self.SIZE[0], height=self.SIZE[1])
 
     def _candidate_devices(self) -> list[int | str]:
-        return [p for p in _video_devices() if GRIPPER_CAMERA_LABEL in _v4l2_name(p)]
+        return [p for p in _video_devices() if self.LABEL in _v4l2_name(p)]
 
     def _try_open(self) -> None:
         super()._try_open()
@@ -497,8 +503,7 @@ class GripperCamera(CameraService):
 
     def grab_frame(self, require_live: bool = True) -> np.ndarray:
         try:
-            # The camera is mounted sideways: turn the picture so that the fingers point up.
-            return cv2.rotate(super().grab_frame(require_live=require_live), cv2.ROTATE_90_COUNTERCLOCKWISE)
+            return super().grab_frame(require_live=require_live)
         finally:
             with self._lock:
                 if self._idle_timer is not None:
@@ -506,6 +511,25 @@ class GripperCamera(CameraService):
                 self._idle_timer = threading.Timer(self.IDLE_CLOSE_S, self.release)
                 self._idle_timer.daemon = True
                 self._idle_timer.start()
+
+
+class GripperCamera(ViewCamera):
+    """The camera on the gripper: a view of the grasp. Its board gets hot while it streams."""
+
+    LABEL = GRIPPER_CAMERA_LABEL
+    SIZE = (640, 480)
+
+    def grab_frame(self, require_live: bool = True) -> np.ndarray:
+        # The camera is mounted sideways: turn the picture so that the fingers point up.
+        return cv2.rotate(super().grab_frame(require_live=require_live), cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+
+class SideCamera(ViewCamera):
+    """The webcam beside the mat: it shows heights, which the overhead camera cannot."""
+
+    LABEL = SIDE_CAMERA_LABEL
+    SIZE = (1280, 720)
+    FOURCC = "MJPG"  # uncompressed, USB limits the frame rate
 
 
 # Rows of the upright gripper picture that cross both fingertips, and the columns around
