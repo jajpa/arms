@@ -656,7 +656,7 @@ class ArmPrimitives:
                 self.move_joints(path[0])
             raise
 
-    def _follow(self, path: list[dict[str, float]], lifting: bool = False) -> None:
+    def _follow(self, path: list[dict[str, float]], lifting: bool = False, seconds: float = PATH_SECONDS) -> None:
         """Follow joint waypoints in one motion; the console corrects droop on the way."""
         self._guard()
         if self.dry_run:
@@ -666,11 +666,11 @@ class ArmPrimitives:
         scale = self._duration_scale(path[0], path[-1])
         if lifting:
             scale = max(MIN_LIFT_SCALE, scale)
-        self._post("/api/path", {"points": path, "duration": PATH_SECONDS * scale,
+        self._post("/api/path", {"points": path, "duration": seconds * scale,
                                  "max_speed_deg_s": min(MAX_JOINT_SPEED_DEG_S / scale,
                                                         LOADED_SPEED_LIMITS["shoulder_lift"])})
         entry = self._record("path", points=len(path), to=dict(path[-1]))
-        entry["peak_load_pct"] = self._wait_watching_load(timeout=20.0 * max(1.0, scale))
+        entry["peak_load_pct"] = self._wait_watching_load(timeout=(18.0 + seconds) * max(1.0, scale))
         want = forward_kinematics(path[-1], signs=self.signs, dims=self.dims)
         got = self.current_pose_mm()
         entry["error_mm"] = [round(got[k] - want[k], 1) for k in ("x", "y", "z")]

@@ -2345,6 +2345,7 @@ function renderPlan(d) {
     if (Array.isArray(st.xy_mm)) parts.push(`(${st.xy_mm[0]}, ${st.xy_mm[1]}) mm`);
     if (Array.isArray(st.px)) parts.push(`[${st.px[0]}, ${st.px[1]} px]`);
     if (st.tilt_deg) parts.push(`leaning ${st.tilt_deg}°`);
+    if (st.tall) parts.push(`front grip, about ${Math.round(st.tall.height / 10)} cm tall`);
     coords.textContent = parts.join("  ");
     row.appendChild(coords);
 
@@ -2505,8 +2506,11 @@ $("vision-plan").addEventListener("click", async () => {
     }
     renderPlan(d);
     const valid = Boolean(d.compiled && d.compiled.valid);
-    const badDrop = ((d.compiled && d.compiled.steps) || []).find(s => s.tool === "place" && !s.valid);
+    const steps = (d.compiled && d.compiled.steps) || [];
+    const bad = steps.find(s => s.tool !== "place" && s.error);
+    const badDrop = steps.find(s => s.tool === "place" && !s.valid);
     setStatus(valid ? `Planned in ${d.elapsed_s}s — ready to execute`
+      : bad ? `Planned, but ${bad.error}`
       : badDrop ? `Planned, but ${badDrop.error}. Press Set drop spot to choose another.`
       : `Planned in ${d.elapsed_s}s (${d.compiled && d.compiled.has_clarify ? "clarification needed" : "invalid plan"})`, valid ? "ok" : "err");
     $("vision-frame").src = visionFrameUrl();

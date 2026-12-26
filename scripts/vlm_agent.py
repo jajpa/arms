@@ -20,6 +20,7 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arm_config import ROOT, load_config, load_replays  # noqa: E402
+from front_grip import carry_front, plan_front  # noqa: E402
 from kinematics import (  # noqa: E402
     IKError,
     load_dims,
@@ -29,12 +30,17 @@ from kinematics import (  # noqa: E402
 )
 from placement import SEARCH_MM, correct_placement, find_objects, object_near  # noqa: E402
 from primitives import ArmPrimitives  # noqa: E402
+from tall_objects import drawn_outline, find_tall, lean_deg, top_in_view  # noqa: E402
 from test_vlm import make_synthetic_desk, strip_code_fences  # noqa: E402
 
 CAMERA_CFG_PATH = ROOT / "config" / "camera.json"
 LOGS_DIR = ROOT / ".vlm_logs"
 MARKER_MM = 32.0  # printed marker size on the mat (camera.py --generate-mat)
 DROP_MARGIN_MM = 5.0  # kept free between a set-down object and a marker
+TALL_MOVED_MM = 15.0  # a tall object found further than this from its place in the plan was moved
+# Less free memory than this and no run starts: when it ran out (0.6 GB left), the console
+# froze, lost the motors and the arm sagged on restart, which would drop a held object.
+MIN_FREE_MEMORY_GB = 3.0
 UNKNOWN_DROP_MM = 75.0  # side of the square assumed for an object that could not be measured
 
 
@@ -245,6 +251,25 @@ def with_drop_point(plan: dict, point: list[float]) -> dict:
     return {**plan, "steps": steps}
 
 
+def _tall_on_mat(frame: np.ndarray, H: np.ndarray, point_mm: tuple[float, float] | None,
+                 ) -> tuple[list[dict], dict | None, list[dict]]:
+    """Tall objects standing on the mat, the one drawn at `point_mm`, and the other objects around that one."""
+    tall = find_tall(frame, H)
+    aimed = None
+    if point_mm is not None:
+        aimed = next((t for t in tall if cv2.pointPolygonTest(drawn_outline(t), point_mm, True) >= -8.0), None)
+    if aimed is None:
+        return tall, None, []
+    outline = drawn_outline(aimed)
+    others = [o for o in find_objects(frame, H) if cv2.pointPolygonTest(outline, o["xy"], True) < -15.0]
+    others += [{"xy": t["xy"], "length": t["diameter"]} for t in tall if t is not aimed]
+    return tall, aimed, others
+
+
+def _round_geom(tall: dict) -> dict:
+    return {"length_mm": tall["diameter"], "span_mm": tall["diameter"], "long_axis_deg": 0.0}
+
+
 def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: np.ndarray | None = None) -> dict:
     """Convert normalized VLM coordinates to table mm and pre-validate IK & replay names.
 
@@ -278,7 +303,16 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: n
         all_valid = False
 
     picked = next((s for s in raw_steps if s.get("tool") == "pick"), None)
-    geom = _picked_footprint(plan, picked, frame, H) if frame is not None and picked else None
+    tall, aimed, others = [], None, []
+    if frame is not None:
+        aim = (picked or {}).get("point")
+        aim = pixel_to_table_mm(H, *_norm_to_px(aim, w, h)) if isinstance(aim, list) and len(aim) == 2 else None
+        tall, aimed, others = _tall_on_mat(frame, H, aim)
+    geom = _picked_footprint(plan, picked, frame, H) if frame is not None and picked and aimed is None else None
+
+    def front_route(target: tuple[float, float]) -> dict:
+        return plan_front(aimed["xy"], aimed["diameter"], aimed["height"], target, cfg["presets"]["Home"],
+                          limits, signs, dims, others)
 
     def approach(at: tuple[float, float], fin_z: str, measured: dict | None, min_tilt: float = 0.0) -> dict:
         return plan_approach(*at, float(dims[fin_z]), min_tilt_deg=min_tilt, limits=limits, signs=signs, dims=dims,
@@ -303,7 +337,31 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: n
                 cstep["px"] = [round(u, 1), round(v, 1)]
                 cstep["xy_mm"] = [x_mm, y_mm]
 
-                if tool == "hover":
+                if aimed is not None:
+                    tools = [s.get("tool") for s in raw_steps if s.get("tool") != "home"]
+                    if tool == "pick":
+                        cstep["xy_mm"] = [round(v, 1) for v in aimed["xy"]]
+                        cstep["tall"] = aimed
+                        cstep["footprint_mm"] = drawn_outline(aimed).tolist()
+                        front_route(aimed["xy"])
+                        if tools == ["pick"]:
+                            raise ValueError("a tall object also needs a place to go: press Set drop spot")
+                    if tools != ["pick", "place"]:
+                        raise ValueError("a tall object can only be picked up and set down, nothing else in one plan")
+                    if tool == "place":
+                        cstep["footprint_mm"] = [[x_mm + aimed["diameter"] / 2.0 * math.cos(a),
+                                                  y_mm + aimed["diameter"] / 2.0 * math.sin(a)]
+                                                 for a in np.linspace(0.0, 2.0 * math.pi, 24, endpoint=False)]
+                        check_drop_spot(x_mm, y_mm, _round_geom(aimed), dims)
+                        if not top_in_view(H, frame.shape, (x_mm, y_mm), aimed):
+                            raise ValueError(f"the camera could not see the top of the object at ({x_mm:.0f}, {y_mm:.0f}) "
+                                             "mm; choose a spot closer to the arm")
+                        front_route((x_mm, y_mm))
+                elif tall:
+                    x_t, y_t = tall[0]["xy"]
+                    raise ValueError(f"something tall stands at ({x_t:.0f}, {y_t:.0f}) mm, which the arm could knock "
+                                     "over; move it or take it away first")
+                elif tool == "hover":
                     cstep["tilt_deg"] = approach((x_mm, y_mm), "grasp_z_mm", None)["tilt_deg"]
                 elif tool == "pick":
                     at, measured = (x_mm, y_mm), None
@@ -466,6 +524,55 @@ def save_run_log(
     return run_dir
 
 
+def _require_memory() -> None:
+    """Raise RuntimeError when the computer is so short of memory that it could freeze during a run."""
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            free = int(line.split()[1]) / 1e6
+            if free < MIN_FREE_MEMORY_GB:
+                raise RuntimeError(f"only {free:.1f} GB of memory is free and the computer could freeze while the arm "
+                                   f"moves; close other programs until {MIN_FREE_MEMORY_GB:.0f} GB is free")
+
+
+def _carries_tall(compiled: dict) -> bool:
+    return any(s.get("tall") for s in compiled["steps"])
+
+
+def _run_tall(arm: ArmPrimitives, compiled: dict, cam: dict | None) -> None:
+    """Carry the plan's tall object to its drop spot with a front grip, looking before and after.
+
+    Raises RuntimeError when it is not where the plan saw it, or not standing at the drop spot in the end.
+    """
+    pick = next(s for s in compiled["steps"] if s["tool"] == "pick")
+    place = next(s for s in compiled["steps"] if s["tool"] == "place")
+    tall, target, others = pick["tall"], tuple(place["xy_mm"]), []
+    start = len(arm.history)
+    look = cam is not None and not arm.dry_run
+    if look:
+        arm.observe()
+        frame = cam["frame_provider"]()
+        arm.home(keep_gripper=True)
+        _, seen, others = _tall_on_mat(frame, cam["H"], tuple(tall["rim"][0]))
+        if seen is None or math.dist(seen["xy"], tall["xy"]) > TALL_MOVED_MM:
+            raise RuntimeError("the tall object is not where the plan saw it; press Plan again")
+        tall = seen
+    arm._record("tall_object", xy=list(tall["xy"]), diameter_mm=round(tall["diameter"], 1), height_mm=tall["height"])
+    carry_front(arm, plan_front(tall["xy"], tall["diameter"], tall["height"], target, arm.cfg["presets"]["Home"],
+                                arm.limits, arm.signs, arm.dims, others),
+                None if not look else
+                lambda xy, lift, pivot: lean_deg(cam["frame_provider"](), cam["H"], xy, tall, lift, pivot))
+    monitor_step(arm, pick, arm.history[start:])
+    if look:
+        arm.observe()
+        frame = cam["frame_provider"]()
+        arm.home(keep_gripper=True)
+        seen = min(find_tall(frame, cam["H"]), key=lambda t: math.dist(t["xy"], target), default=None)
+        off = math.dist(seen["xy"], target) if seen else None
+        arm._record("placement_check", target=list(target), seen=list(seen["xy"]) if seen else None, off_mm=off)
+        if off is None or off > float(arm.dims["place_tolerance_mm"]):
+            raise RuntimeError("the camera does not see the tall object standing at the drop spot; have a look at it")
+
+
 def _run_monitored(arm: ArmPrimitives, step: dict, cam: dict | None) -> None:
     start = len(arm.history)
     _run_single_step(arm, step, cam=cam)
@@ -509,6 +616,7 @@ def execute_plan(
     With `cam`, a placed object is looked at from above afterwards and moved again when it
     missed its target (correct_placement). A pick that missed its object ends the plan with
     RuntimeError, at Home, instead of going on to the drop spot.
+    A tall object is carried with a front grip instead (_run_tall).
     `cancel` aborts the sequence (MotionAborted) before its next move once set.
     """
     if compiled.get("has_clarify"):
@@ -519,7 +627,12 @@ def execute_plan(
     if not compiled.get("valid"):
         raise RuntimeError("refusing to execute invalid compiled plan")
 
+    if not dry_run:
+        _require_memory()
     arm = ArmPrimitives(url=arm_url, dry_run=dry_run, cancel=cancel)
+    if _carries_tall(compiled):
+        _run_tall(arm, compiled, cam)
+        return arm.history
     for step in compiled["steps"]:
         start = len(arm.history)
         _run_monitored(arm, step, cam)
@@ -1080,7 +1193,12 @@ def execute_closed_loop(
     if not compiled.get("valid") or compiled.get("has_clarify"):
         raise RuntimeError("refusing to execute invalid compiled plan")
 
+    if not dry_run:
+        _require_memory()
     arm = ArmPrimitives(url=arm_url, dry_run=dry_run, cancel=cancel)
+    if _carries_tall(compiled):  # checks its own result, without the VLM
+        _run_tall(arm, compiled, {"frame_provider": frame_provider, "H": H})
+        return {"ok": True, "aborted": False, "abort_reason": "", "verifications": [], "history": arm.history}
     cam = {"frame_provider": frame_provider, "vlm_url": vlm_url, "H": H} if regrasp else None
     verifications: list[dict] = []
     aborted = False
