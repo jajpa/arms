@@ -11,14 +11,15 @@ import threading
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arm_config import load_config, load_replays  # noqa: E402
+from camera import fingertip_gap_px  # noqa: E402
 from kinematics import (  # noqa: E402
     BODY_JOINTS,
-    FIN_TIP_BELOW_TCP_MM,
     IKError,
     forward_kinematics,
     inverse_kinematics,
@@ -27,7 +28,7 @@ from kinematics import (  # noqa: E402
     gripper_pct_for_gap,
     load_signs,
     lowest_gripper_z,
-    plan_grasp,
+    plan_approach,
     tip_z_for_fingertip,
 )
 
@@ -44,8 +45,8 @@ NEAR_LIMIT_DEG = 3.0
 MAX_JOINT_SPEED_DEG_S = 40.0
 # Average speeds (deg/s, gripper % per second) that hold even when motion_duration_scale
 # speeds the arm up. The elbow reads 31 % load at 40 deg/s and 41 % at 60, and the arm
-# stops itself at contact_load_pct (40).
-LOADED_SPEED_LIMITS = {"elbow_flex": 50.0, "shoulder_lift": 60.0, "gripper": 50.0}
+# stops itself at contact_load_pct (40). With the gripper camera on it peaks at 38 % at 50.
+LOADED_SPEED_LIMITS = {"elbow_flex": 45.0, "shoulder_lift": 60.0, "gripper": 50.0}
 # Straight-down paths: spacing of the waypoints, and the least time one way takes.
 PATH_STEP_MM = 5.0
 PATH_SECONDS = 2.0
@@ -57,6 +58,12 @@ MIN_LIFT_SCALE = 1.0
 OPEN_SPEED_PCT_S = 50.0
 GRIP_SPEED_PCT_S = 40.0
 SQUEEZE_SPEED_PCT_S = 15.0
+SQUEEZE_PCT = 25.0  # load to squeeze a small object to: firm enough, gentler than a normal grip
+# Fingertips squeezed together that stay this far apart in the gripper camera's picture
+# hold something. Measured: 6-14 px empty, 34-44 px around a 17 mm object, 28 px when only
+# its narrow head is held. What shows between the tips does not tell: an object left on the
+# mat shows there too.
+HELD_GAP_PX = 20.0
 # The elbow-centering step before a big shoulder_lift drop keeps the gripper this high.
 ELBOW_CENTER_MIN_Z_MM = 40.0
 # From a folded pose (shoulder_lift below this) the gripper is raised to this elbow/wrist
@@ -64,6 +71,12 @@ ELBOW_CENTER_MIN_Z_MM = 40.0
 FOLDED_LIFT_DEG = -70.0
 RAISED_ELBOW_DEG = 80.0
 RAISED_WRIST_DEG = 16.0
+# Folding back Home from a pose with the gripper this far (mm) out from the shoulder: the
+# shoulder's average speed (deg/s). At 40 deg/s it peaks at 28 % from 250 mm (21 cm out,
+# tilted) and at 36 % from 320 mm (29 cm out). No move that far out runs faster than
+# motion_duration_scale 1.
+FAR_LEVER_MM = 280.0
+FAR_FOLD_SPEED_DEG_S = 25.0
 # Gripper height kept at Home while an object is held (see home()).
 CARRY_MIN_Z_MM = 60.0
 # Largest wrist_flex at the observe pose while an object is held (see observe()).
@@ -237,10 +250,10 @@ class ArmPrimitives:
             self._sim_joints.update(targets)
             self._sim_torque = True
             return self._record("go", targets=dict(targets), duration=duration)
-        scale = float(self.dims["motion_duration_scale"])
+        cur = self.live_joints()
+        scale = self._duration_scale(cur, {**cur, **targets})
         if set(targets) == {"gripper"}:
             scale = max(1.0, scale)  # jaws in a hurry load up as if they held something
-        cur = self.live_joints()
         duration = max(duration * scale, *(abs(targets[j] - cur[j]) / v for j, v in LOADED_SPEED_LIMITS.items()
                                            if j in targets and j in cur), 0.0)
         body = {"targets": targets, "duration": duration}
@@ -253,6 +266,17 @@ class ArmPrimitives:
             if stop_load_pct is None:  # else it is meant to stop early
                 entry["status"] = self._await_arrival(targets)
         return res
+
+    def _far_out(self, joints: dict[str, float]) -> bool:
+        """Whether the gripper is more than FAR_LEVER_MM out from the shoulder."""
+        pose = forward_kinematics(joints, signs=self.signs, dims=self.dims)
+        shoulder = pose["joints_xyz"]["shoulder_lift"]
+        return math.hypot(pose["x"] - shoulder[0], pose["y"] - shoulder[1]) > FAR_LEVER_MM
+
+    def _duration_scale(self, *poses: dict[str, float]) -> float:
+        """motion_duration_scale for a move between `poses`; never fast far out."""
+        scale = float(self.dims["motion_duration_scale"])
+        return max(1.0, scale) if any(self._far_out(p) for p in poses) else scale
 
     def _await_arrival(self, targets: dict[str, float]) -> dict:
         """The servos trail the end of a move: go on once they are there, at most SETTLE_S later."""
@@ -439,10 +463,11 @@ class ArmPrimitives:
         duration: float = 1.5,
     ) -> dict:
         """Move gripper to a safe hover height above (x, y) mm."""
+        approach = self._approach(x, y, float(self.dims["grasp_z_mm"]), None)
         if z is None:
-            z = float(self.dims["hover_z_mm"])
+            z = approach["z_hover"]
         if pitch_deg is None:
-            pitch_deg = float(self.dims["grasp_pitch_deg"])
+            pitch_deg = approach["pitch_deg"]
         return self.move_ee(x, y, z, pitch_deg=pitch_deg, roll_deg=roll_deg, gripper=gripper, duration=duration)
 
     def open_gripper(self, value: float | None = None, duration: float = 0.5) -> dict:
@@ -471,12 +496,10 @@ class ArmPrimitives:
         """Close in one motion until the gripper load reaches `threshold_pct`.
 
         A stiff object stops the jaws on the way. The soft fins bend around others and
-        meet with little load, so once closed the settled load tells whether anything is
-        held (`gripper_hold_load_pct`; jaws that meet empty read only friction). If so
-        they squeeze on until the threshold; empty jaws are not pressed together.
-
-        Thin or light objects barely load the fins and read as empty. With `squeeze_pct`
-        the jaws squeeze on in any case, up to that load.
+        meet with little load, so once closed they squeeze on: until the threshold when
+        the load shows an object, else gently to SQUEEZE_PCT, as they may be empty or
+        around a light object. Only then can is_holding tell which. `squeeze_pct` sets
+        the load to squeeze to in any case.
         """
         threshold = float(self.dims["gripper_load_threshold_pct"]) if threshold_pct is None else float(threshold_pct)
         if close_val is None:
@@ -490,96 +513,112 @@ class ArmPrimitives:
         travel = max(0.0, self.live_joints()["gripper"] - close_val)
         self._send_go({"gripper": close_val}, duration=travel / GRIP_SPEED_PCT_S, wait=True, stop_load_pct=threshold)
         stopped_at = self._get("/api/state").get("load_stop_pct")
-        holding, load = self.is_holding()
-        closed_load = load
-        if (holding or squeeze_pct is not None) and stopped_at is None:
+        closed_load = self._settled_load()
+        if stopped_at is None:
+            if squeeze_pct is None:
+                loaded = closed_load >= float(self.dims["gripper_hold_load_pct"])
+                squeeze_pct = threshold if loaded else SQUEEZE_PCT
             end = self.limits["gripper"][0]
             self._send_go({"gripper": end}, duration=(close_val - end) / SQUEEZE_SPEED_PCT_S, wait=True,
-                          stop_load_pct=threshold if squeeze_pct is None else squeeze_pct)
+                          stop_load_pct=squeeze_pct)
             stopped_at = self._get("/api/state").get("load_stop_pct")
-            holding, load = self.is_holding()
+        holding, load, gap = self.is_holding()
         live_pos = round(self.live_joints()["gripper"], 2)
         self._record("close_force_limited", threshold_pct=threshold, stopped_at_pct=stopped_at,
-                     closed_load_pct=closed_load, load_pct=load, gripper_pos=live_pos, holding=holding)
+                     closed_load_pct=closed_load, load_pct=load, gap_px=gap, gripper_pos=live_pos, holding=holding)
         return {"gripper_pos": live_pos, "load_pct": load, "holding": holding}
 
-    def is_holding(self) -> tuple[bool, float]:
-        """Whether the settled gripper load says something is between the jaws."""
-        time.sleep(0.35)  # let the load settle after the last move
+    def fingertip_gap(self) -> float | None:
+        """Gap between the fingertips seen by the gripper camera; None when it cannot tell."""
+        resp = requests.get(f"{self.url}/api/vision/gripper.jpg", timeout=10.0)
+        if resp.status_code == 503:  # the camera is offline
+            return None
+        resp.raise_for_status()
+        return fingertip_gap_px(cv2.imdecode(np.frombuffer(resp.content, np.uint8), cv2.IMREAD_COLOR))
+
+    def _settled_load(self) -> float:
+        """Gripper load (%) once it has settled after the last move."""
+        time.sleep(0.35)
         reads = [v for v in (self.gripper_load_pct() for _ in range(3)) if v is not None]
         if not reads:
             raise MotionAborted("gripper load unreadable; cannot tell whether an object is held")
-        load = sorted(reads)[len(reads) // 2]
-        return load >= float(self.dims["gripper_hold_load_pct"]), load
+        return sorted(reads)[len(reads) // 2]
 
-    def _aim(self, x: float, y: float) -> tuple[float, float]:
-        """Where to send the TCP so that it ends up at (x, y) as the overhead camera sees it.
+    def is_holding(self) -> tuple[bool, float, float | None]:
+        """Whether something is between the squeezed jaws, the settled load, and the fingertip gap.
 
-        The arm ends up a constant `aim_offset_mm` beside where it is sent (measured from
-        logged targets and landings of low objects, which the camera sees undistorted).
+        A small or light object barely loads the soft fins. When the load is low the
+        gripper camera decides by the gap; without its picture the object counts as not held.
         """
-        dx, dy = self.dims["aim_offset_mm"]
-        return x - dx, y - dy
+        load = self._settled_load()
+        if load >= float(self.dims["gripper_hold_load_pct"]):
+            return True, load, None
+        gap = self.fingertip_gap()
+        return gap is not None and gap >= HELD_GAP_PX, load, gap
+
+    def _approach(self, x: float, y: float, fin_z: float, closing_axis_deg: float | None,
+                  min_tilt_deg: float = 0.0) -> dict:
+        return plan_approach(x, y, fin_z, closing_axis_deg=closing_axis_deg, min_tilt_deg=min_tilt_deg,
+                             limits=self.limits, signs=self.signs, dims=self.dims)
+
+    def tilt_to_place(self, x: float, y: float, closing_axis_deg: float | None = None) -> float:
+        """Lean the gripper needs to set an object down at (x, y); pick it up with the same."""
+        return self._approach(x, y, float(self.dims["drop_z_mm"]), closing_axis_deg)["tilt_deg"]
 
     def pick(
         self,
         x: float,
         y: float,
         z_grasp: float | None = None,
-        z_hover: float | None = None,
-        pitch_deg: float | None = None,
         open_val: float | None = None,
         close_val: float | None = None,
         width_mm: float | None = None,
         closing_axis_deg: float | None = None,
         squeeze_pct: float | None = None,
+        min_tilt_deg: float = 0.0,
     ) -> dict:
         """Pick the object centred at (x, y): hover open -> descend -> force-limited close -> lift.
+
+        The gripper points down, or leans outwards when the object is far or `min_tilt_deg`
+        asks for it, because it goes somewhere far (tilt_to_place).
 
         The TCP sits between the parallel jaws, so it goes on the centre (wrist rolled
         to `closing_axis_deg` when given) and, unless `open_val` is given, the jaws
         open only to `width_mm + 2 * grasp_clearance_mm`. Unknown width: they open
         as far as the gripper allows.
 
-        With `squeeze_pct` (see close_gripper_force_limited) the load does not decide
-        whether the object is held: it is treated as held, and the caller has to look.
+        `squeeze_pct`: see close_gripper_force_limited.
         """
         if z_grasp is None:
             z_grasp = float(self.dims["grasp_z_mm"])
-        if z_hover is None:
-            z_hover = float(self.dims["hover_z_mm"])
-        if pitch_deg is None:
-            pitch_deg = float(self.dims["grasp_pitch_deg"])
         if close_val is None:
             close_val = float(self.dims["gripper_close"])
 
-        if z_hover <= z_grasp:
-            raise ValueError(f"z_hover ({z_hover}) must be above z_grasp ({z_grasp})")
         clearance = float(self.dims["grasp_clearance_mm"])
         if width_mm is None:
             width_mm = float(self.dims["gripper_max_span_mm"]) - 2.0 * clearance
         if open_val is None:
             open_val = gripper_pct_for_gap(width_mm + 2.0 * clearance, self.dims)
-        g = plan_grasp(*self._aim(x, y), z_grasp + FIN_TIP_BELOW_TCP_MM, pitch_deg, closing_axis_deg=closing_axis_deg,
-                       limits=self.limits, signs=self.signs, dims=self.dims)
+        g = self._approach(x, y, z_grasp, closing_axis_deg, min_tilt_deg)
         tx, ty = g["tip_xy"]
-        roll = g["roll_deg"]
+        roll, pitch_deg, z_hover = g["roll_deg"], g["pitch_deg"], g["z_hover"]
         z_tip = tip_z_for_fingertip(tx, ty, z_grasp, pitch_deg, roll, open_val,
                                     limits=self.limits, signs=self.signs, dims=self.dims)
-        self._record("pick", x=x, y=y, z_grasp=z_grasp, z_tip=z_tip, z_hover=z_hover, pitch_deg=pitch_deg,
+        self._record("pick", x=x, y=y, z_grasp=z_grasp, z_tip=z_tip,
                      width_mm=round(width_mm, 1), open_val=open_val, **g)
         path = self._vertical_path(tx, ty, z_hover, z_tip, pitch_deg, roll)
         self._go_above(path, gripper=open_val)
         self._descend(path)
         holding = self.close_gripper_force_limited(close_val=close_val, squeeze_pct=squeeze_pct)["holding"]
         self._follow(path[::-1], lifting=True)
-        if holding and not self.dry_run:
-            # The object can slip out during the lift; the load drops when it does.
-            holding, load = self.is_holding()
-            self._record("hold_check", holding=holding, load_pct=load)
-        self.held = {"width_mm": width_mm, "closing_deg": g["closing_deg"]}
-        if not holding and squeeze_pct is None:
-            self.held = None
+        if not self.dry_run:
+            # The object can slip out during the lift, and on the mat the tips may drag
+            # apart, so the reading up here decides.
+            holding, load, gap = self.is_holding()
+            self._record("hold_check", holding=holding, load_pct=load, gap_px=gap)
+        # Kept even when the jaws seem empty: if that is wrong, place must still open wide
+        # enough to let the object go, and home carry it clear of the table.
+        self.held = {"width_mm": width_mm, "closing_deg": g["closing_deg"], "tilt_deg": g["tilt_deg"]}
         return {"holding": holding, "grasp_plan": g}
 
     def _vertical_path(self, tx: float, ty: float, z_top: float, z_low: float, pitch_deg: float,
@@ -624,7 +663,7 @@ class ArmPrimitives:
             self._sim_joints.update(path[-1])
             self._record("path", points=len(path), to=dict(path[-1]))
             return
-        scale = float(self.dims["motion_duration_scale"])
+        scale = self._duration_scale(path[0], path[-1])
         if lifting:
             scale = max(MIN_LIFT_SCALE, scale)
         self._post("/api/path", {"points": path, "duration": PATH_SECONDS * scale,
@@ -641,8 +680,6 @@ class ArmPrimitives:
         x: float,
         y: float,
         z_drop: float | None = None,
-        z_hover: float | None = None,
-        pitch_deg: float | None = None,
         open_val: float | None = None,
     ) -> dict:
         """Put the held object's centre on (x, y): hover -> descend -> release -> lift.
@@ -654,21 +691,14 @@ class ArmPrimitives:
         """
         if z_drop is None:
             z_drop = float(self.dims["drop_z_mm"])
-        if z_hover is None:
-            z_hover = float(self.dims["hover_z_mm"])
-        if pitch_deg is None:
-            pitch_deg = float(self.dims["grasp_pitch_deg"])
-        if z_hover <= z_drop:
-            raise ValueError(f"z_hover ({z_hover}) must be above z_drop ({z_drop})")
-        closing = self.held["closing_deg"] if self.held is not None else None
-        g = plan_grasp(*self._aim(x, y), z_drop + FIN_TIP_BELOW_TCP_MM, pitch_deg, closing_axis_deg=closing,
-                       limits=self.limits, signs=self.signs, dims=self.dims)
+        closing, tilt = (self.held["closing_deg"], self.held["tilt_deg"]) if self.held is not None else (None, 0.0)
+        g = self._approach(x, y, z_drop, closing, tilt)
         tx, ty = g["tip_xy"]
-        roll = g["roll_deg"]
+        roll, pitch_deg, z_hover = g["roll_deg"], g["pitch_deg"], g["z_hover"]
         held = self.live_joints().get("gripper", float(self.dims["gripper_close"]))
         z_tip = tip_z_for_fingertip(tx, ty, z_drop, pitch_deg, roll, held,
                                     limits=self.limits, signs=self.signs, dims=self.dims)
-        self._record("place", x=x, y=y, z_drop=z_drop, z_tip=z_tip, z_hover=z_hover, pitch_deg=pitch_deg, **g)
+        self._record("place", x=x, y=y, z_drop=z_drop, z_tip=z_tip, **g)
         path = self._vertical_path(tx, ty, z_hover, z_tip, pitch_deg, roll)
         self._go_above(path)
         self._descend(path)
@@ -685,6 +715,10 @@ class ArmPrimitives:
         self.held = None
         self._follow(path[::-1], lifting=True)
         return {"grasp_plan": g}
+
+    def _fold_seconds(self, cur: dict[str, float], lift: float) -> float:
+        """Least move duration for folding the shoulder from `cur` back to `lift`."""
+        return abs(cur["shoulder_lift"] - lift) / FAR_FOLD_SPEED_DEG_S if self._far_out(cur) else 0.0
 
     def home(self, duration: float = 2.0, keep_gripper: bool = False) -> dict:
         """Move to the Home preset from config/arm.json and wait until idle.
@@ -706,10 +740,12 @@ class ArmPrimitives:
                 pose["elbow_flex"] -= 1.0
             home_pose["elbow_flex"] = round(pose["elbow_flex"], 2)
         self._record("home", duration=duration, keep_gripper=keep_gripper, elbow_flex=home_pose.get("elbow_flex"))
-        if self.live_joints().get("shoulder_lift", 0.0) > FOLDED_LIFT_DEG:
+        cur = self.live_joints()
+        if cur.get("shoulder_lift", 0.0) > FOLDED_LIFT_DEG:
             # The way out in reverse (_unfold): fold up high, then lower over the base.
             self.move_joints({"shoulder_lift": home_pose["shoulder_lift"], "wrist_flex": RAISED_WRIST_DEG,
-                              "elbow_flex": min(float(home_pose["elbow_flex"]), RAISED_ELBOW_DEG)}, duration=duration)
+                              "elbow_flex": min(float(home_pose["elbow_flex"]), RAISED_ELBOW_DEG)},
+                             duration=max(duration, self._fold_seconds(cur, home_pose["shoulder_lift"])))
         return self.move_joints(home_pose, duration=duration, wait=True)
 
     def observe(self, duration: float = 1.5) -> dict:
@@ -770,8 +806,8 @@ def run_selftest(url: str) -> int:
     arm = ArmPrimitives(url=url, dry_run=True)
 
     arm.hover(200.0, 0.0, z=70.0)
-    arm.pick(180.0, 80.0, z_grasp=20.0, z_hover=80.0)
-    arm.place(200.0, -80.0, z_drop=25.0, z_hover=80.0)
+    arm.pick(180.0, 80.0, z_grasp=20.0)
+    arm.place(200.0, -80.0, z_drop=25.0)
     arm.run_replay("DUM-E: Excited Wave")
     arm.safe_release()
 
@@ -821,13 +857,11 @@ def main() -> int:
     p_pick.add_argument("x", type=float)
     p_pick.add_argument("y", type=float)
     p_pick.add_argument("--z-grasp", type=float, default=20.0)
-    p_pick.add_argument("--z-hover", type=float, default=80.0)
 
     p_place = sub.add_parser("place", help="Place at (x, y) mm")
     p_place.add_argument("x", type=float)
     p_place.add_argument("y", type=float)
     p_place.add_argument("--z-drop", type=float, default=25.0)
-    p_place.add_argument("--z-hover", type=float, default=80.0)
 
     sub.add_parser("home", help="Move to Home pose")
     sub.add_parser("release", help="Move to Home, wait, then disable torque")
@@ -847,10 +881,10 @@ def main() -> int:
         sol = arm.hover(args.x, args.y, z=args.z)
         print(json.dumps(sol, indent=2))
     elif args.cmd == "pick":
-        res = arm.pick(args.x, args.y, z_grasp=args.z_grasp, z_hover=args.z_hover)
+        res = arm.pick(args.x, args.y, z_grasp=args.z_grasp)
         print(json.dumps(res, indent=2))
     elif args.cmd == "place":
-        res = arm.place(args.x, args.y, z_drop=args.z_drop, z_hover=args.z_hover)
+        res = arm.place(args.x, args.y, z_drop=args.z_drop)
         print(json.dumps(res, indent=2))
     elif args.cmd == "home":
         arm.home()

@@ -17,6 +17,7 @@ config/
   motor_guard.json             # load, stall and temperature limits
   calibration/
     follower.json              # per-joint homing offsets and ranges
+firmware/gripper_camera/       # USB webcam firmware for the camera on the gripper
 scripts/
   _env.sh                      # venv + HF_LEROBOT_HOME
   arm_config.py                # shared loader for config/arm.json
@@ -250,6 +251,16 @@ Open **http://127.0.0.1:8765**.
   picture to choose where the object goes. The outline shows the space it will take;
   spots outside the yellow area (`drop_area_mm`) or over a marker are refused, also
   when the model chose them.
+- **Far objects**: up to about 26 cm out the gripper points down. Farther out it
+  leans 30° or 40° outwards, which the plan shows as "leaning". It picks up and sets down
+  with the same lean, so the object stays level. A long object out there has
+  to point away from the arm: one lying across it is refused, because one leaning fin would
+  close far above the other. Moves that far out never run faster than normal speed. The whole
+  object has to stay on the mat, 5 mm short of its far edge, or the camera cannot measure it.
+- **Gripper camera** (Vision tab): tick **Live** for the view from the
+  [gripper camera](#gripper-camera). Plans use the overhead camera.
+- **Side view** (Vision tab): tick **Live** for the Lenovo webcam beside the mat. It
+  shows heights, and is never used for plans.
 - **Hold / Release**: Hold energizes the arm where it is. Release goes Home, lowers
   the gripper to the table (`rest_pose` in `config/arm.json`) and then turns the
   torque off. If the arm cannot reach Home it keeps holding and says why.
@@ -343,6 +354,29 @@ Options: `--device /dev/input/eventN`, `--speed 35` (deg/s), `--deadzone 0.12`,
 Releasing the deadman stops commands and the arm holds its pose. Joints whose
 torque the motor guard has cut are frozen at their live position and ignored by
 the controller until **Clear safety** in the web console.
+
+## Gripper camera
+
+A Seeed XIAO ESP32S3 Sense, flashed as a USB webcam named `Gripper Camera`
+(640×480 at 15 fps by default; also 1280×720, 800×600 and 320×240). It switches its
+sensor off 3 s after the last viewer closes it, because it gets hot while streaming.
+
+```bash
+firmware/gripper_camera/flash.sh    # build (needs Docker), then unplug and replug the board
+```
+
+If the camera board or its ribbon cable is loose, the XIAO stays a serial port
+(`/dev/serial/by-id/usb-Espressif_*`) and prints what is wrong instead of becoming a
+webcam. If `flash.sh` does not find the board, hold **BOOT** while plugging it in.
+
+After a pick it also tells whether a small or light object is held, by how far apart it
+keeps the closed fingertips. Without the camera only the gripper load decides, and such
+an object counts as missed. `HELD_GAP_PX` (`scripts/primitives.py`) depends on where the
+camera sits: check it after moving the mount. It cannot tell for an object as green as the
+fins, which counts as missed even while it is held.
+
+The smooth fins do not hold small, rounded objects well: a 15 mm wide toy duck kept popping
+out when picked up 29 cm away.
 
 ## Motor guard
 

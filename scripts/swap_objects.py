@@ -17,9 +17,9 @@ import cv2
 import numpy as np
 import requests
 
-from kinematics import plan_grasp
-from placement import SQUEEZE_PCT, correct_placement, find_objects
-from primitives import ArmPrimitives
+from kinematics import plan_approach
+from placement import correct_placement, find_objects
+from primitives import SQUEEZE_PCT, ArmPrimitives
 from vlm_agent import load_homography
 
 URL = "http://127.0.0.1:8765"
@@ -67,16 +67,17 @@ def check(arm: ArmPrimitives, obj: dict, places: list[tuple[float, float]]) -> N
     if obj["width"] > room:
         raise ValueError(f"object {describe(obj)} is too wide for the gripper ({room:.0f} mm)")
     for x, y in places:
-        plan_grasp(*arm._aim(x, y), float(arm.dims["hover_z_mm"]), float(arm.dims["grasp_pitch_deg"]),
-                   closing_axis_deg=obj["axis"] + 90.0, limits=arm.limits, signs=arm.signs, dims=arm.dims)
+        plan_approach(x, y, float(arm.dims["grasp_z_mm"]), closing_axis_deg=obj["axis"] + 90.0,
+                      limits=arm.limits, signs=arm.signs, dims=arm.dims)
 
 
 def transfer(arm: ArmPrimitives, obj: dict, target: tuple[float, float], exact: bool = True) -> dict:
     """Move `obj` to `target` and return it as the camera sees it there; `exact` also corrects a small miss."""
     for attempt in range(1, ATTEMPTS + 1):
         print(f"  attempt {attempt}: {describe(obj)} -> ({target[0]:.0f}, {target[1]:.0f})", flush=True)
-        arm.pick(*obj["xy"], width_mm=obj["width"], closing_axis_deg=(obj["axis"] + 90.0) % 180.0,
-                 squeeze_pct=SQUEEZE_PCT)
+        closing = (obj["axis"] + 90.0) % 180.0
+        arm.pick(*obj["xy"], width_mm=obj["width"], closing_axis_deg=closing, squeeze_pct=SQUEEZE_PCT,
+                 min_tilt_deg=arm.tilt_to_place(*target, closing))
         arm.place(*target)
         arm.home(keep_gripper=True)
         obj = same_object(obj, look())

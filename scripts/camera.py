@@ -337,6 +337,8 @@ class CameraOffline(RuntimeError):
 
 
 OVERHEAD_CAMERA_LABEL = "PhoneCam"  # card_label phonecam gives v4l2loopback
+GRIPPER_CAMERA_LABEL = "Gripper Camera"  # CONFIG_TUSB_PRODUCT in firmware/gripper_camera
+SIDE_CAMERA_LABEL = "Lenovo FHD"
 
 
 def _v4l2_name(path: str) -> str:
@@ -344,6 +346,10 @@ def _v4l2_name(path: str) -> str:
         return (Path("/sys/class/video4linux") / Path(path).name / "name").read_text().strip()
     except OSError:
         return ""
+
+
+def _video_devices() -> list[str]:
+    return sorted(glob.glob("/dev/video*"), key=lambda p: (len(p), p))
 
 
 class CameraService:
@@ -356,6 +362,7 @@ class CameraService:
     REPROBE_S = 5.0  # minimum interval between /dev/video* probes while offline
     FRESH_WAIT_S = 0.005  # a grab that took longer had to wait for a new frame
     MAX_QUEUED = 16  # more than any V4L2 queue OpenCV asks for
+    FOURCC: str | None = None  # pixel format to ask the camera for
 
     def __init__(self, device: int | str | None = None, width: int = 1280, height: int = 720):
         env_dev = os.environ.get("CAMERA_DEVICE")
@@ -375,10 +382,11 @@ class CameraService:
     def _candidate_devices(self) -> list[int | str]:
         if self.requested_device is not None:
             return [self.requested_device]
-        paths = sorted(glob.glob("/dev/video*"), key=lambda p: (len(p), p))
+        paths = [p for p in _video_devices()
+                 if not any(label in _v4l2_name(p) for label in (GRIPPER_CAMERA_LABEL, SIDE_CAMERA_LABEL))]
         # The homography belongs to the overhead PhoneCam (v4l2loopback). When it
-        # exists, never fall back to another webcam (e.g. a side-view USB camera):
-        # its frames would be read through the wrong calibration.
+        # exists, never fall back to another webcam: its frames would be read through
+        # the wrong calibration.
         overhead = [p for p in paths if OVERHEAD_CAMERA_LABEL in _v4l2_name(p)]
         return overhead or paths
 
@@ -386,6 +394,8 @@ class CameraService:
         for dev in self._candidate_devices():
             cap = cv2.VideoCapture(dev)
             if cap is not None and cap.isOpened():
+                if self.FOURCC is not None:
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.FOURCC))
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
                 cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
@@ -465,6 +475,85 @@ class CameraService:
             if self._cap is not None:
                 self._cap.release()
                 self._cap = None
+
+
+class ViewCamera(CameraService):
+    """A camera found by its name that only gives a view, without table calibration.
+
+    It is closed when nobody has asked for a picture for a while.
+    """
+
+    LABEL: str
+    SIZE: tuple[int, int]
+    IDLE_CLOSE_S = 5.0
+    DARK_FRAMES = 5  # the exposure settles during the first frames after opening
+
+    def __init__(self):
+        self._idle_timer: threading.Timer | None = None
+        super().__init__(width=self.SIZE[0], height=self.SIZE[1])
+
+    def _candidate_devices(self) -> list[int | str]:
+        return [p for p in _video_devices() if self.LABEL in _v4l2_name(p)]
+
+    def _try_open(self) -> None:
+        super()._try_open()
+        if self._cap is not None:
+            for _ in range(self.DARK_FRAMES):
+                self._cap.grab()
+
+    def grab_frame(self, require_live: bool = True) -> np.ndarray:
+        try:
+            return super().grab_frame(require_live=require_live)
+        finally:
+            with self._lock:
+                if self._idle_timer is not None:
+                    self._idle_timer.cancel()
+                self._idle_timer = threading.Timer(self.IDLE_CLOSE_S, self.release)
+                self._idle_timer.daemon = True
+                self._idle_timer.start()
+
+
+class GripperCamera(ViewCamera):
+    """The camera on the gripper: a view of the grasp. Its board gets hot while it streams."""
+
+    LABEL = GRIPPER_CAMERA_LABEL
+    SIZE = (640, 480)
+
+    def grab_frame(self, require_live: bool = True) -> np.ndarray:
+        # The camera is mounted sideways: turn the picture so that the fingers point up.
+        return cv2.rotate(super().grab_frame(require_live=require_live), cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+
+class SideCamera(ViewCamera):
+    """The webcam beside the mat: it shows heights, which the overhead camera cannot."""
+
+    LABEL = SIDE_CAMERA_LABEL
+    SIZE = (1280, 720)
+    FOURCC = "MJPG"  # uncompressed, USB limits the frame rate
+
+
+# Rows of the upright gripper picture that cross both fingertips, and the columns around
+# the place where they meet.
+TIP_ROWS = range(368, 384, 3)
+TIP_COLS = (200, 345)
+
+
+def fingertip_gap_px(frame: np.ndarray) -> float | None:
+    """Distance between the green fingertips in a gripper camera picture, jaws closed.
+
+    An object between the tips keeps them apart, whatever is in the background. None when
+    the tips cannot be told from what is around them.
+    """
+    b, g, r = (c.astype(np.float32) for c in cv2.split(cv2.GaussianBlur(frame, (5, 5), 0)))
+    green = (g > 1.05 * r) & (g > b)  # ratios, because the fins are often in shadow
+    gaps = []
+    for y in TIP_ROWS:
+        cols = np.flatnonzero(green[y, TIP_COLS[0]:TIP_COLS[1]])
+        if len(cols) > 1:
+            gaps.append(int(np.diff(cols).max()))
+    if len(gaps) < len(TIP_ROWS) / 2:
+        return None
+    return float(np.median(gaps))
 
 
 def run_selftest() -> int:
