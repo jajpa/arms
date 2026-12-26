@@ -2344,7 +2344,7 @@ function renderPlan(d) {
     const parts = [];
     if (Array.isArray(st.xy_mm)) parts.push(`(${st.xy_mm[0]}, ${st.xy_mm[1]}) mm`);
     if (Array.isArray(st.px)) parts.push(`[${st.px[0]}, ${st.px[1]} px]`);
-    if (st.ik_preview && st.ik_preview.pitch_used_deg != null) parts.push(`pitch ${st.ik_preview.pitch_used_deg}°`);
+    if (st.tilt_deg) parts.push(`leaning ${st.tilt_deg}°`);
     coords.textContent = parts.join("  ");
     row.appendChild(coords);
 

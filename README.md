@@ -251,6 +251,12 @@ Open **http://127.0.0.1:8765**.
   picture to choose where the object goes. The outline shows the space it will take;
   spots outside the yellow area (`drop_area_mm`) or over a marker are refused, also
   when the model chose them.
+- **Far objects**: up to about 26 cm out the gripper points down. Farther out it
+  leans 30° or 40° outwards, which the plan shows as "leaning". It picks up and sets down
+  with the same lean, so the object stays level. A long object out there has
+  to point away from the arm: one lying across it is refused, because one leaning fin would
+  close far above the other. Moves that far out never run faster than normal speed. The whole
+  object has to stay on the mat, 5 mm short of its far edge, or the camera cannot measure it.
 - **Gripper camera** (Vision tab): tick **Live** for the view from the
   [gripper camera](#gripper-camera). Plans use the overhead camera.
 - **Side view** (Vision tab): tick **Live** for the Lenovo webcam beside the mat. It

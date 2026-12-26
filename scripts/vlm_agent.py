@@ -22,12 +22,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arm_config import ROOT, load_config, load_replays  # noqa: E402
 from kinematics import (  # noqa: E402
     IKError,
-    inverse_kinematics,
     load_dims,
     load_limits,
     load_signs,
+    plan_approach,
 )
-from placement import correct_placement, find_objects  # noqa: E402
+from placement import SEARCH_MM, correct_placement, find_objects  # noqa: E402
 from primitives import ArmPrimitives  # noqa: E402
 from test_vlm import make_synthetic_desk, strip_code_fences  # noqa: E402
 
@@ -220,6 +220,8 @@ def check_drop_spot(x: float, y: float, geom: dict | None, dims: dict) -> None:
                          f"(x {area['x'][0]:.0f} to {area['x'][1]:.0f}, y {area['y'][0]:.0f} to {area['y'][1]:.0f})")
     center, (length, width), angle = drop_footprint(x, y, geom)
     grown = (center, (length + 2 * DROP_MARGIN_MM, width + 2 * DROP_MARGIN_MM), angle)
+    if cv2.boxPoints(grown)[:, 0].max() > SEARCH_MM[1]:
+        raise ValueError("the object would reach the far edge of the mat, where the camera cannot measure it")
     for name, rect in marker_rects_mm().items():
         if cv2.rotatedRectangleIntersection(grown, rect)[0] != cv2.INTERSECT_NONE:
             raise ValueError(f"the object would cover marker ID {name}, which the camera needs")
@@ -278,7 +280,12 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: n
     picked = next((s for s in raw_steps if s.get("tool") == "pick"), None)
     geom = _picked_footprint(plan, picked, frame, H) if frame is not None and picked else None
 
-    for step in raw_steps:
+    def approach(at: tuple[float, float], fin_z: str, measured: dict | None, min_tilt: float = 0.0) -> dict:
+        return plan_approach(*at, float(dims[fin_z]), min_tilt_deg=min_tilt, limits=limits, signs=signs, dims=dims,
+                             closing_axis_deg=_grip_across(measured)[1] if measured is not None else None)
+
+    carry_tilt = 0.0  # lean of the last pick; its place keeps it
+    for i, step in enumerate(raw_steps):
         cstep = dict(step)
         tool = str(step.get("tool") or "").strip()
         cstep["valid"] = True
@@ -296,28 +303,30 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: n
                 cstep["px"] = [round(u, 1), round(v, 1)]
                 cstep["xy_mm"] = [x_mm, y_mm]
 
-                pitch_deg = float(dims["grasp_pitch_deg"])
-                z_hover = float(dims["hover_z_mm"])
-                z_grasp = float(dims["grasp_z_mm"])
-                z_drop = float(dims["drop_z_mm"])
-
                 if tool == "hover":
-                    z = float(step.get("z", z_hover))
-                    sol = inverse_kinematics(x_mm, y_mm, z, pitch_deg=pitch_deg, limits=limits, signs=signs, dims=dims)
-                    cstep["ik_preview"] = {"z": sol["targets"], "pitch_used_deg": sol["pitch_used_deg"]}
+                    cstep["tilt_deg"] = approach((x_mm, y_mm), "grasp_z_mm", None)["tilt_deg"]
                 elif tool == "pick":
-                    sol_h = inverse_kinematics(x_mm, y_mm, z_hover, pitch_deg=pitch_deg, limits=limits, signs=signs, dims=dims)
-                    sol_g = inverse_kinematics(x_mm, y_mm, z_grasp, pitch_deg=pitch_deg, limits=limits, signs=signs, dims=dims)
-                    cstep["ik_preview"] = {"hover": sol_h["targets"], "grasp": sol_g["targets"], "pitch_used_deg": sol_g["pitch_used_deg"]}
+                    at, measured = (x_mm, y_mm), None
                     if step is picked and geom is not None and _plausible(geom, x_mm, y_mm):
+                        if max(c[0] for c in geom["corners_mm"]) > SEARCH_MM[1] - 1.0:
+                            raise ValueError("the object reaches the far edge of the mat, where the camera cannot "
+                                             "measure it; move it closer to the arm")
                         cstep["object"] = geom  # measured already: run_regrasp need not look again
+                        at, measured = geom["center_mm"], geom
+                    place = next((s for s in raw_steps[i + 1:] if s.get("tool") in ("pick", "place")), {})
+                    needed = 0.0
+                    if place.get("tool") == "place" and len(place.get("point") or []) == 2:
+                        try:
+                            needed = approach(pixel_to_table_mm(H, *_norm_to_px(place["point"], w, h)),
+                                              "drop_z_mm", measured)["tilt_deg"]
+                        except IKError:
+                            pass  # reported at the place step
+                    carry_tilt = cstep["tilt_deg"] = approach(at, "grasp_z_mm", measured, needed)["tilt_deg"]
                 elif tool == "place":
                     if frame is not None:
                         cstep["footprint_mm"] = cv2.boxPoints(drop_footprint(x_mm, y_mm, geom)).tolist()
                         check_drop_spot(x_mm, y_mm, geom, dims)
-                    sol_h = inverse_kinematics(x_mm, y_mm, z_hover, pitch_deg=pitch_deg, limits=limits, signs=signs, dims=dims)
-                    sol_d = inverse_kinematics(x_mm, y_mm, z_drop, pitch_deg=pitch_deg, limits=limits, signs=signs, dims=dims)
-                    cstep["ik_preview"] = {"hover": sol_h["targets"], "drop": sol_d["targets"], "pitch_used_deg": sol_d["pitch_used_deg"]}
+                    cstep["tilt_deg"] = approach((x_mm, y_mm), "drop_z_mm", geom, carry_tilt)["tilt_deg"]
             elif tool == "run_replay":
                 name = str(step.get("name") or "")
                 if name not in replay_names:
@@ -354,6 +363,17 @@ def _drop_hover_before_pick(steps: list[dict]) -> list[dict]:
                      or bool(step.get("label")) and step.get("label") == following.get("label")))
 
     return [s for s, following in zip(steps, [*steps[1:], {}]) if not redundant(s, following)]
+
+
+def _grip_across(geom: dict) -> tuple[float, float | None]:
+    """Width between the jaws and their closing axis for a measured object.
+
+    An elongated object is gripped across its short axis; a roundish one from any side
+    (None) and is treated as wide as its longest side.
+    """
+    if geom["length_mm"] >= ELONGATED_RATIO * geom["span_mm"]:
+        return geom["span_mm"], (geom["long_axis_deg"] + 90.0) % 180.0
+    return geom["length_mm"], None
 
 
 def _picked_footprint(plan: dict, pick: dict, frame: np.ndarray, H: np.ndarray) -> dict | None:
@@ -597,7 +617,7 @@ def _run_single_step(arm: ArmPrimitives, step: dict, cam: dict | None = None) ->
         if cam is not None and callable(cam.get("frame_provider")):
             run_regrasp(arm, step, cam["frame_provider"], cam["vlm_url"], cam["H"])
         else:
-            arm.pick(x, y)
+            arm.pick(x, y, min_tilt_deg=step.get("tilt_deg", 0.0))
     elif tool == "place":
         x, y = step["xy_mm"]
         arm.place(x, y)
@@ -908,20 +928,17 @@ def run_regrasp(
     """
     dims = arm.dims
 
-    z_hover = float(dims["hover_z_mm"])
-    z_grasp = float(dims["grasp_z_mm"])
-    pitch = float(dims["grasp_pitch_deg"])
-    close_val = float(dims["gripper_close"])
     max_span_mm = float(dims["gripper_max_span_mm"])
 
     label = str(step.get("label") or "target object")
     x, y = step["xy_mm"]
     geom = step.get("object")
+    tilt = float(step.get("tilt_deg") or 0.0)  # the lean that suits the pick and where it goes next
     arm._record("regrasp", label=label, plan_xy_mm=[x, y], measured_in_plan=geom is not None)
     if geom is None:
         geom = _look_for_object(arm, label, x, y, frame_provider, vlm_url, H)
     if geom is None:
-        res = arm.pick(x, y, z_grasp=z_grasp, z_hover=z_hover, pitch_deg=pitch, close_val=close_val)
+        res = arm.pick(x, y, min_tilt_deg=tilt)
         return {"fallback": True, "center_mm": [x, y], "roll_deg": res["grasp_plan"]["roll_deg"]}
 
     arm._record(
@@ -935,13 +952,9 @@ def run_regrasp(
     )
 
     # Plan the grasp from the measured boundaries. The TCP sits between the
-    #    parallel jaws, so it goes on the object's centre. An elongated object is
-    #    gripped across its short axis (wrist rolled to it); a roundish one keeps
-    #    the configured roll and is treated as wide as its longest side.
+    #    parallel jaws, so it goes on the object's centre.
     cx, cy = geom["center_mm"]
-    elongated = geom["length_mm"] >= ELONGATED_RATIO * geom["span_mm"]
-    width = geom["span_mm"] if elongated else geom["length_mm"]
-    closing_axis = (geom["long_axis_deg"] + 90.0) % 180.0 if elongated else None
+    width, closing_axis = _grip_across(geom)
 
     warnings: list[str] = []
     if width > max_span_mm:
@@ -950,8 +963,7 @@ def run_regrasp(
                 closing_axis_deg=closing_axis, warnings=warnings)
 
     # Lower the open jaws around the object, close, and lift.
-    res = arm.pick(cx, cy, z_grasp=z_grasp, z_hover=z_hover, pitch_deg=pitch,
-                   close_val=close_val, width_mm=width, closing_axis_deg=closing_axis)
+    res = arm.pick(cx, cy, width_mm=width, closing_axis_deg=closing_axis, min_tilt_deg=tilt)
     return {"fallback": False, "center_mm": [cx, cy], "roll_deg": res["grasp_plan"]["roll_deg"],
             "width_mm": width, "warnings": warnings}
 
@@ -1010,11 +1022,7 @@ def _retry_target(arm: ArmPrimitives, adjusted_point: list, img_shape: tuple[int
     """Map a verifier's normalized point to a pick-able table target, or raise IKError."""
     u, v = _norm_to_px(adjusted_point, img_shape[1], img_shape[0])
     x_mm, y_mm = pixel_to_table_mm(H, u, v)
-    inverse_kinematics(
-        x_mm, y_mm, float(arm.dims["grasp_z_mm"]),
-        pitch_deg=float(arm.dims["grasp_pitch_deg"]),
-        limits=arm.limits, signs=arm.signs, dims=arm.dims,
-    )
+    plan_approach(x_mm, y_mm, float(arm.dims["grasp_z_mm"]), limits=arm.limits, signs=arm.signs, dims=arm.dims)
     return {"px": [round(u, 1), round(v, 1)], "xy_mm": [x_mm, y_mm]}
 
 
@@ -1106,7 +1114,7 @@ def execute_closed_loop(
             if tool == "pick":
                 cur_step.update(target)
             else:
-                recovery = {"tool": "pick", "label": obj_label, **target}
+                recovery = {"tool": "pick", "label": obj_label, "tilt_deg": cur_step.get("tilt_deg", 0.0), **target}
 
         if not step_done:
             aborted = True

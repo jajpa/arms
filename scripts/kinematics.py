@@ -72,17 +72,17 @@ DEFAULT_DIMS = {
     # The jaws stop closing at this load. The motor guard cuts the torque at 50 % held for 1 s.
     "gripper_load_threshold_pct": 40.0,
     # Settled gripper load at or above which the jaws hold something. Position cannot
-    # tell: the soft fins wrap an object and let the tips close almost fully. Below it
+    # tell: the soft fins wrap an object and let the tips close almost fully. Measured: 4-6 %
+    # empty, 10 % around a box on its narrow side, 14-18 % around heavier ones. Below it
     # the gripper camera decides (ArmPrimitives.is_holding).
-    "gripper_hold_load_pct": 12.0,
+    "gripper_hold_load_pct": 9.0,
     # Place releases by opening this much beyond the holding position, slowly, instead
     # of snapping fully open. Unvalidated: live places drifted 18-67 mm, and whether
     # the release or a grasp/tracking offset causes that is not yet isolated.
     "gripper_release_pct": 20.0,
     # Where the centre of an object may be set down (table mm). Nearer than x = 190 the
-    # gripper parks beside it at Home; farther than 255 the fins pass a stapler-sized
-    # object with less than 1.5 mm to spare.
-    "drop_area_mm": {"x": [190.0, 255.0], "y": [-75.0, 75.0]},
+    # gripper parks beside it at Home; farther than 290 is untested.
+    "drop_area_mm": {"x": [190.0, 290.0], "y": [-75.0, 75.0]},
     # A place is verified when the object is seen within this distance of its target.
     "place_tolerance_mm": 25.0,
     # Verification pose reached from Home: Home's shoulder, forearm raised and the
@@ -110,6 +110,22 @@ URDF_CHAIN = [
     # on the roll axis, centred between the fins, 9.3 mm above the fin tips.
     (None,            [0.0, 0.0, -0.118775],         [-math.pi, 0.0, -3.09291]),
 ]
+
+
+# Farther than this (mm) from the base's turning axis the arm cannot hold the gripper
+# upright, so it is leaned outwards by a fixed angle: the least of GRASP_TILTS_DEG that is
+# in reach with TILT_SPARE_DEG to spare. Tested to 29 cm in front of the base's edge.
+TILT_BEYOND_MM = 310.0
+GRASP_TILTS_DEG = (30.0, 40.0)
+TILT_SPARE_DEG = 5.0
+# Leaning fins hold an object this far (mm) above their tips, so behind them.
+TILT_GRIP_HEIGHT_MM = 12.5
+TILTED_HOVER_Z_MM = 90.0
+# Steepest closing direction (sine of its angle to the table). An object lying across the
+# reach would put one leaning fin far above the other.
+MAX_JAW_SLOPE = 0.25
+# Up to this reach an object that rules out a lean is still gripped from above.
+UPRIGHT_LIMIT_MM = 320.0
 
 
 class IKError(ValueError):
@@ -421,6 +437,62 @@ def plan_grasp(
     if not candidates:
         raise IKError("; ".join(errors))
     return min(candidates, key=lambda c: abs(c["roll_deg"]))
+
+
+def plan_approach(
+    x: float,
+    y: float,
+    fin_z: float,
+    closing_axis_deg: float | None = None,
+    min_tilt_deg: float = 0.0,
+    limits: dict[str, tuple[float, float]] | None = None,
+    signs: dict[str, int] | None = None,
+    dims: dict | None = None,
+) -> dict:
+    """How to grasp, or set down, an object that the overhead camera sees (or shall see) at (x, y).
+
+    Near the arm the gripper points down; beyond TILT_BEYOND_MM it leans outwards. A held
+    object leans with it, so a pick and its set-down need the same lean to keep the object
+    level: `min_tilt_deg` is the one the other end needs. Allows for `aim_offset_mm`. Returns plan_grasp's result with "tilt_deg", "pitch_deg" and
+    "z_hover"; raises IKError when it is out of reach or lies the wrong way for a lean.
+    """
+    signs = signs or load_signs()
+    dims = dims or load_dims()
+    limits = limits or load_limits()
+    kw = {"limits": limits, "signs": signs, "dims": dims}
+    z_low = float(fin_z) + FIN_TIP_BELOW_TCP_MM
+    tx, ty = float(x) - float(dims["aim_offset_mm"][0]), float(y) - float(dims["aim_offset_mm"][1])
+    axis = np.array([dims["base_offset_mm"][i] + 1000.0 * URDF_CHAIN[0][1][i] for i in (0, 1)])
+    out = np.array([tx, ty]) - axis
+    reach = float(np.hypot(*out))
+
+    def from_above() -> dict:
+        pitch, z_hover = float(dims["grasp_pitch_deg"]), float(dims["hover_z_mm"])
+        inverse_kinematics(tx, ty, z_hover, pitch_deg=pitch, **kw)
+        g = plan_grasp(tx, ty, z_low, pitch, closing_axis_deg=closing_axis_deg, **kw)
+        return {**g, "tilt_deg": 0.0, "pitch_deg": pitch, "z_hover": z_hover}
+
+    if reach <= TILT_BEYOND_MM and min_tilt_deg <= 0.0:
+        return from_above()
+
+    for tilt in (t for t in GRASP_TILTS_DEG if t >= min_tilt_deg):
+        cx, cy = np.array([tx, ty]) + out / reach * TILT_GRIP_HEIGHT_MM * math.sin(math.radians(tilt))
+        try:
+            for spare in (TILT_SPARE_DEG, 0.0):
+                for z in (z_low, TILTED_HOVER_Z_MM):
+                    inverse_kinematics(cx, cy, z, pitch_deg=tilt - spare - 90.0, allow_pitch_relax=False, **kw)
+        except IKError:
+            continue
+        pitch = tilt - 90.0
+        g = plan_grasp(cx, cy, z_low, pitch, closing_axis_deg=closing_axis_deg, **kw)
+        sol = inverse_kinematics(cx, cy, z_low, pitch_deg=pitch, roll_deg=g["roll_deg"], **kw)
+        if abs(_fk_raw(sol["targets"], signs, dims)[3][2, 1]) > MAX_JAW_SLOPE:
+            if reach <= UPRIGHT_LIMIT_MM and min_tilt_deg <= 0.0:
+                return from_above()
+            raise IKError(f"at ({x:.0f}, {y:.0f}) mm the gripper has to lean, and then it cannot grip an object lying "
+                          "across; turn the object to point away from the arm, or bring it closer")
+        return {**g, "tilt_deg": tilt, "pitch_deg": pitch, "z_hover": TILTED_HOVER_Z_MM}
+    raise IKError(f"({x:.0f}, {y:.0f}) mm is out of reach, even with the gripper leaning {GRASP_TILTS_DEG[-1]:.0f} deg")
 
 
 def _refine_position(
