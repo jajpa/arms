@@ -11,6 +11,7 @@ their whole width and squeezed inwards; the thin tips only pinch it and let it s
 forwards, as a 16 cm bottle did gripped 8 mm past its centre.
 The wide fins turn the object square to them, so it leans outwards as the jaws close. While
 it is lifted the first few mm the wrist turns to LEVEL_PITCH_DEG, which brings it upright.
+The overhead camera then measures the lean that is left, and the wrist takes that out too.
 It can still swing between the two fins, so it is gripped above its middle, where it hangs
 straight: held too low, the bottle swung 30 deg over and fell when it was let go. The
 overhead camera watches for that, and a leaning object is never let go.
@@ -19,7 +20,7 @@ overhead camera watches for that, and a leaning object is never let go.
 import math
 import time
 from collections.abc import Callable
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import numpy as np
 
@@ -53,6 +54,8 @@ APPROACH_MM = 60.0  # it starts this far before the centre
 HOLD_SHARE = 0.62  # the fins hold the object at this share of its height
 LEVEL_PITCH_DEG = -4.0  # pitch at which the held object is upright
 HELD_BACK_MM = 4.0  # closing, the flared fins push the object this much towards the palm
+CORRECT_FROM_DEG, CORRECT_MAX_DEG = 1.5, 10.0  # lean the wrist corrects after the first lift
+CORRECT_S = 1.5
 LEVEL_OUT_DEG_MM = 0.4  # backing out, the gripper tilts down again: it reaches less far in when level
 SQUEEZE_MM = 10.0  # each soft fin gives way this much at most when the jaws close
 LIFT_MM = 30.0
@@ -63,7 +66,7 @@ MAX_HEIGHT_MM = 180.0
 # The gripper camera and its bracket in the TCP frame (mm; -x is up in this grip), read off side
 # pictures with the bottle as scale: good to about 5 mm.
 _CAMERA_MM = np.array([(x, y, z) for x in (-105.0, -73.0) for y in (-20.0, 20.0) for z in (-90.0, -51.0)])
-CAMERA_GAP_MM = 8.0
+CAMERA_GAP_MM = 7.0
 MIN_GAP_MM = 3.0  # between the open gripper and the object, on the way in and out
 MIN_LOW_MM = 10.0  # lowest point of the gripper above the mat
 OTHERS_GAP_MM = 12.0  # between the carried object and others on the mat
@@ -126,8 +129,10 @@ def _deepest(at_center: dict[str, float], outward: np.ndarray, xy: tuple[float, 
 
 def plan_front(xy: tuple[float, float], diameter: float, height: float, target: tuple[float, float],
                home: dict[str, float], limits: dict, signs: dict, dims: dict,
-               others: list[dict] | None = None) -> dict:
+               others: list[dict] | None = None, level_pitch: float = LEVEL_PITCH_DEG, roll: float = 0.0) -> dict:
     """Joint waypoints that take the object standing at `xy` to `target` (mm).
+
+    Once lifted it is held at `level_pitch` and `roll` (deg).
 
     `others` are the other objects on the mat (placement.find_objects); the carried one
     must stay clear of them. Raises ValueError (IKError when out of reach) when it cannot be done safely.
@@ -146,11 +151,11 @@ def plan_front(xy: tuple[float, float], diameter: float, height: float, target: 
         return inverse_kinematics(x, y, z, pitch_deg=FRONT_PITCH_DEG, roll_deg=0.0, allow_pitch_relax=False,
                                   limits=limits, signs=signs, dims=dims)["targets"]
 
-    def held_pose(reach: float, turn: float, z: float, pitch: float) -> dict[str, float]:
+    def held_pose(reach: float, turn: float, z: float, pitch: float, roll: float = roll) -> dict[str, float]:
         """Pose that holds the object's centre at `reach`, with the fins on it at height `z`."""
         p = math.radians(pitch)
         x, y = axis + (reach + along * math.cos(p)) * np.array([math.cos(turn), math.sin(turn)]) - aim
-        return inverse_kinematics(x, y, z + along * math.sin(p), pitch_deg=pitch, roll_deg=0.0,
+        return inverse_kinematics(x, y, z + along * math.sin(p), pitch_deg=pitch, roll_deg=roll,
                                   allow_pitch_relax=False, limits=limits, signs=signs, dims=dims)["targets"]
 
     def in_reach(name: str, spot: tuple[float, float], make) -> list[dict[str, float]]:
@@ -172,21 +177,21 @@ def plan_front(xy: tuple[float, float], diameter: float, height: float, target: 
     level_z = hold_z  # the object's base is on the mat with the fins at this height
     first = LIFT_CHECKS_MM[0]
     turn_up = [(z_held + (level_z + first - z_held) * min(1.0, 2.0 * f), FRONT_PITCH_DEG
-                + (LEVEL_PITCH_DEG - FRONT_PITCH_DEG) * f) for f in np.linspace(0.0, 1.0, 18)]
+                + (level_pitch - FRONT_PITCH_DEG) * f, roll * f) for f in np.linspace(0.0, 1.0, 18)]
     rises = [np.linspace(a, b, 4) for a, b in zip(LIFT_CHECKS_MM, LIFT_CHECKS_MM[1:])]
     drop = np.linspace(LIFT_MM, -SET_DOWN_MM, 9)
     back = np.arange(0.0, APPROACH_MM + past + 0.1, 4.0)
     approach = in_reach("pick spot", xy, lambda: [pose(r0, a0, d, grip_z) for d in drive])
     lifts = in_reach("pick spot", xy, lambda: [
-        [held_pose(r_held, a0, z, pitch) for z, pitch in turn_up],
-        *([held_pose(r_held, a0, level_z + z, LEVEL_PITCH_DEG) for z in rise] for rise in rises)])
+        [held_pose(r_held, a0, *at) for at in turn_up],
+        *([held_pose(r_held, a0, level_z + z, level_pitch) for z in rise] for rise in rises)])
     steps = max(2, math.ceil(max(abs(math.degrees(a1 - a0)) / 3.0, abs(r1 - r0) / 5.0)) + 1)
     way = [(r_held + (r1 - r_held) * f, a0 + (a1 - a0) * f) for f in np.linspace(0.0, 1.0, steps)]
-    lower = in_reach("drop spot", target, lambda: [held_pose(r1, a1, level_z + z, LEVEL_PITCH_DEG) for z in drop])
+    lower = in_reach("drop spot", target, lambda: [held_pose(r1, a1, level_z + z, level_pitch) for z in drop])
     leave = in_reach("drop spot", target, lambda: [
-        held_pose(r1 - b, a1, level_z - SET_DOWN_MM, max(FRONT_PITCH_DEG, LEVEL_PITCH_DEG - LEVEL_OUT_DEG_MM * b))
+        held_pose(r1 - b, a1, level_z - SET_DOWN_MM, max(FRONT_PITCH_DEG, level_pitch - LEVEL_OUT_DEG_MM * b))
         for b in back])
-    carry = in_reach("drop spot", target, lambda: [held_pose(r, a, level_z + LIFT_MM, LEVEL_PITCH_DEG) for r, a in way])
+    carry = in_reach("drop spot", target, lambda: [held_pose(r, a, level_z + LIFT_MM, level_pitch) for r, a in way])
 
     raised = {"shoulder_lift": home["shoulder_lift"], "elbow_flex": RAISED_ELBOW_DEG, "wrist_flex": RAISED_WRIST_DEG,
               "wrist_roll": 0.0}
@@ -214,7 +219,28 @@ def plan_front(xy: tuple[float, float], diameter: float, height: float, target: 
     seconds = max(2.25, abs(math.degrees(a1 - a0)) / CARRY_DEG_S, abs(r1 - r0) / CARRY_MM_S)
     return {"before": before, "approach": approach, "lifts": lifts, "carry": carry, "lower": lower, "leave": leave,
             "after": after, "carry_seconds": seconds, "hold_z": hold_z, "past_center": past,
-            "from": tuple((axis + r_held * np.array([math.cos(a0), math.sin(a0)])).tolist()), "to": tuple(target)}
+            "from": tuple((axis + r_held * np.array([math.cos(a0), math.sin(a0)])).tolist()), "to": tuple(target),
+            "outward": (math.cos(a0), math.sin(a0)), "level_pitch": level_pitch, "roll": roll,
+            "level": partial(plan_front, xy, diameter, height, target, home, limits, signs, dims, others)}
+
+
+def _levelled(plan: dict, lean: tuple[float, float], signs: dict, dims: dict) -> dict:
+    """`plan` with the wrist turned so that an object leaning by `lean` (deg, table x and y) comes upright."""
+    (ux, uy), (x, y) = plan["outward"], lean
+    out, side = x * ux + y * uy, y * ux - x * uy
+    at = plan["lifts"][0][-1]
+    # Which way a positive roll tips the object sideways follows from the model of the arm.
+    was, now = (_fk_raw({**at, "wrist_roll": at["wrist_roll"] + turn}, signs, dims)[3] for turn in (0.0, 1.0))
+    tipped = (now @ was.T)[:2, 2]  # where one degree of roll takes the top of an upright object
+    per_deg = math.degrees(float(tipped @ (-uy, ux)))
+
+    def small(turn: float) -> float:
+        return 0.0 if abs(turn) < CORRECT_FROM_DEG else max(-CORRECT_MAX_DEG, min(CORRECT_MAX_DEG, turn))
+
+    tilt, turn = small(out), small(-side / per_deg)
+    if not tilt and not turn:
+        return plan
+    return plan["level"](level_pitch=plan["level_pitch"] + tilt, roll=plan["roll"] + turn)
 
 
 def _go(arm: ArmPrimitives, targets: dict[str, float], seconds: float) -> None:
@@ -232,11 +258,12 @@ def _held(arm: ArmPrimitives, when: str) -> bool:
     return holding
 
 
-def carry_front(arm: ArmPrimitives, plan: dict, lean: Callable[[tuple, float, float], float | None] | None) -> None:
+def carry_front(arm: ArmPrimitives, plan: dict,
+                lean: Callable[[tuple, float, float], tuple[float, float] | None] | None) -> None:
     """Run a plan_front route from Home to Home.
 
     `lean(xy, lift, pivot)` measures how far the held object leans (tall_objects.lean_deg);
-    None does without. Raises RuntimeError when the grip fails, with the object back on its
+    None does without. After the first lift the wrist corrects what it finds. Raises RuntimeError when the grip fails, with the object back on its
     spot. When the object leans or is lost, the arm stays where it is and keeps its grip
     (MotionAborted): letting go or folding back could knock it over.
     """
@@ -253,12 +280,33 @@ def carry_front(arm: ArmPrimitives, plan: dict, lean: Callable[[tuple, float, fl
         if lean is None or arm.dry_run:
             return
         time.sleep(0.8)  # let it stop swinging, and the camera catch up
-        deg = lean(xy, lift, plan["hold_z"])
-        arm._record("lean_check", when=when, lean_deg=None if deg is None else round(deg, 1))
+        off = lean(xy, lift, plan["hold_z"])
+        deg = None if off is None else math.hypot(*off)
+        arm._record("lean_check", when=when, lean_deg=None if deg is None else round(deg, 1), lean_xy=off)
         if deg is None or deg > MAX_LEAN_DEG:
             how = "is not seen upright" if deg is None else f"leans {deg:.0f} deg"
             raise MotionAborted(f"the tall object {how} in the grip ({when}), so the arm holds it still. Take hold of "
                                 "it first, then open the gripper")
+
+    def level_wrist() -> dict:
+        """Take out the lean left after the first lift; the plan for the rest of the way."""
+        if lean is None or arm.dry_run:
+            return plan
+        time.sleep(0.8)
+        off = lean(plan["from"], LIFT_CHECKS_MM[0], plan["hold_z"])
+        if off is None:
+            return plan  # check_upright stops the carry
+        try:
+            better = _levelled(plan, off, arm.signs, dims)
+        except ValueError as exc:  # the wrist cannot turn that way here
+            arm._record("lean_correction", lean_xy=off, error=str(exc))
+            return plan
+        arm._record("lean_correction", lean_xy=off, pitch=round(better["level_pitch"], 1), roll=round(better["roll"], 1))
+        if better is not plan:
+            a, b = plan["lifts"][0][-1], better["lifts"][0][-1]
+            follow([{j: a[j] + (b[j] - a[j]) * f for j in a} for f in np.linspace(0.0, 1.0, 6)], seconds=CORRECT_S,
+                   lifting=True)
+        return better
 
     def back_out(path: list[dict[str, float]], raised: dict[str, float]) -> None:
         arm.open_gripper(value=FRONT_OPEN_PCT, duration=2.5 * SLOW_SCALE)
@@ -277,7 +325,8 @@ def carry_front(arm: ArmPrimitives, plan: dict, lean: Callable[[tuple, float, fl
         if not _held(arm, "closed"):
             back_out(plan["approach"][::-1], plan["before"])
             raise RuntimeError("the gripper closed on nothing in front of the tall object; press Plan again to retry")
-        for n, (up, path) in enumerate(zip(LIFT_CHECKS_MM, plan["lifts"])):
+        for n, up in enumerate(LIFT_CHECKS_MM):
+            path = plan["lifts"][n]
             follow(path, seconds=PATH_SECONDS * SLOW_SCALE if n else LEVEL_S, lifting=True)
             if not _held(arm, f"lifted {up:.0f} mm"):
                 if n:
@@ -287,6 +336,8 @@ def carry_front(arm: ArmPrimitives, plan: dict, lean: Callable[[tuple, float, fl
                 back_out(plan["approach"][::-1], plan["before"])
                 raise RuntimeError("the tall object did not come up with the grip, so it was left where it stands; "
                                    "it may be too heavy")
+            if not n:
+                plan = level_wrist()
             check_upright(f"lifted {up:.0f} mm", plan["from"], up)
         follow(plan["carry"], seconds=plan["carry_seconds"], lifting=True)
         if not _held(arm, "carried"):

@@ -64,6 +64,7 @@ def _stand(near_edge: np.ndarray, paper: np.ndarray, below: np.ndarray, cam_z: f
     away = rim - below
     dist = float(np.hypot(*away))
     fits: list[dict] = []
+    rings: list[dict] = []  # every height looked at, with how clearly the ring shows
     for height in np.arange(TALL_MM, MAX_HEIGHT_MM + 1.0, 2.0):
         shrink = 1.0 - height / cam_z
         base, r = below + away * shrink, radius * shrink
@@ -86,20 +87,27 @@ def _stand(near_edge: np.ndarray, paper: np.ndarray, below: np.ndarray, cam_z: f
             line = (base + r * n) + np.linspace(0.05, 0.95, 40)[:, None] * ((rim + radius * n) - (base + r * n))
             sides.append(_seen(near_edge, line))
         seen = _seen(near_edge, arc)
+        rings.append({"xy": tuple(base.tolist()), "diameter": 2.0 * r, "height": float(height),
+                      "seen": (round(seen, 2), round(min(sides), 2))})
         if ((seen >= CLEAR_RING or (seen >= BASE_SEEN and min(sides) >= SIDE_SEEN))
                 and _seen(paper, np.vstack([_circle(base, r + d, angles) for d in (4.0, 7.0)])) >= PAPER_SEEN):
-            fits.append({"xy": tuple(base.tolist()), "diameter": 2.0 * r, "height": float(height),
-                         "seen": (round(seen, 2), round(min(sides), 2))})
+            fits.append(rings[-1])
     # Rings higher up on the object fit as well: the base is the lowest one that stands out.
     clearest = [a for a in fits if all(a["seen"][0] >= b["seen"][0] for b in fits
                                        if abs(a["height"] - b["height"]) <= RING_APART_MM)]
     # Close to the point below the camera the sides are short and faint. The object shows
     # there all the same, by two clear rings one below the other.
-    rings = [c for c in clearest if c["seen"][0] >= CLEAR_RING]
-    stacked = bool(rings) and rings[-1]["height"] - rings[0]["height"] > 2.0 * RING_APART_MM
+    clear = [c for c in clearest if c["seen"][0] >= CLEAR_RING]
+    stacked = bool(clear) and clear[-1]["height"] - clear[0]["height"] > 2.0 * RING_APART_MM
     if not stacked and not any(f["seen"][1] >= SIDE_SEEN for f in fits):
         return None
-    return clearest[-1]
+    # The edge of the base is blurred over 1-2 cm of height; its lower end is the mat.
+    base = clearest[-1]
+    for ring in rings[rings.index(base) + 1:]:
+        if ring["seen"][0] < clearest[-1]["seen"][0] - 0.1:
+            break
+        base = ring
+    return base
 
 
 def _view(frame: np.ndarray, H: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -169,8 +177,8 @@ def top_in_view(H: np.ndarray, shape: tuple[int, ...], xy: tuple[float, float], 
 
 
 def lean_deg(frame: np.ndarray, H: np.ndarray, xy: tuple[float, float], tall: dict, lift: float,
-             pivot: float) -> float | None:
-    """How far (deg) a held object leans, from where its rim shows instead of straight above `xy`.
+             pivot: float) -> tuple[float, float] | None:
+    """How far a held object leans towards +x and +y (deg), from where its rim shows instead of straight above `xy`.
 
     `tall` is it as find_tall saw it standing, `lift` its height above the mat and `pivot`
     the height at which it is gripped, both mm. None when the rim does not show near there:
@@ -183,7 +191,7 @@ def lean_deg(frame: np.ndarray, H: np.ndarray, xy: tuple[float, float], tall: di
     around = np.linspace(0.0, 2.0 * math.pi, 120, endpoint=False)
     steps = np.arange(-window, window + 0.1, 1.0)
     dx, dy = (g.ravel() for g in np.meshgrid(steps, steps, indexing="ij"))
-    best = (0.0, 0.0)  # share of the rim seen, how far off it is
+    best, off = 0.0, np.zeros(2)  # share of the rim seen, how far off it is
     for size in (0.94, 0.97, 1.0, 1.03, 1.06):
         ring = _circle(rim, tall["diameter"] / 2.0 * grown * size, around)
         points = np.stack([ring[:, 0] + dx[:, None], ring[:, 1] + dy[:, None]], axis=-1)
@@ -194,11 +202,14 @@ def lean_deg(frame: np.ndarray, H: np.ndarray, xy: tuple[float, float], tall: di
         on_edge = np.where(inside, near_edge[np.where(inside, rows, 0), np.where(inside, cols, 0)], 0).sum(axis=1)
         # A lifted rim can reach out of the picture: judge the part that is in it.
         seen = np.where(inside.mean(axis=1) >= HELD_RIM_IN_VIEW, on_edge / np.maximum(inside.sum(axis=1), 1), 0.0)
-        i = int(seen.argmax())
-        best = max(best, (float(seen[i]), float(np.hypot(dx[i], dy[i]))))
-    if best[0] < HELD_RIM_SEEN:
+        if seen.max() > best:
+            best = float(seen.max())
+            fits = seen >= best - 0.01  # the edges are a few mm wide: take the middle of all that fit
+            off = np.array([dx[fits].mean(), dy[fits].mean()])
+    if best < HELD_RIM_SEEN:
         return None
-    return math.degrees(math.asin(min(1.0, best[1] / grown / lever)))
+    x, y = np.degrees(np.arcsin(np.clip(off / grown / lever, -1.0, 1.0)))
+    return float(x), float(y)
 
 
 def drawn_outline(tall: dict) -> np.ndarray:
