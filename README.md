@@ -258,7 +258,8 @@ Open **http://127.0.0.1:8765**.
   close far above the other. Moves that far out never run faster than normal speed. The whole
   object has to stay on the mat, 5 mm short of its far edge, or the camera cannot measure it.
 - **Tall objects** (Vision tab): a round object taller than about 6 cm, such as a bottle, is
-  gripped from the front instead of from above. The plan shows "front grip" and needs a drop spot
+  gripped from the front instead of from above, as deep between the fins as it goes. The plan
+  shows "front grip" and needs a drop spot
   near enough for the overhead camera to see its top (for a 16 cm bottle up to x = 245 mm).
   Jaws and camera allow objects up to about 40 mm wide and 18 cm tall. If the object leans in the
   grip, the arm holds it still and says so: press **Stop**, take hold of it, then open the gripper.

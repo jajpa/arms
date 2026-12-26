@@ -5,9 +5,13 @@ drives in at the object from the arm's side, closes around it, lifts it a little
 it to the drop spot at that height, sets it down and backs out the way it came. The
 whole route is planned, and checked in the model of the arm, before anything moves.
 
-The object can swing between the two fins, so it is gripped above its middle, where it
-hangs straight: gripped at 7.5 cm, a 16 cm bottle swung 30 deg over and fell when it was
-let go. The overhead camera watches for that, and a leaning object is never let go.
+The gripper drives in as deep as its palm and camera allow (_deepest). The fins flare
+towards their roots, where they are wide and stiff, so an object back there is held over
+their whole width and squeezed inwards; the thin tips only pinch it and let it slip out
+forwards, as a 16 cm bottle did gripped 8 mm past its centre.
+It can still swing between the two fins, so it is gripped above its middle, where it hangs
+straight: held too low, the bottle swung 30 deg over and fell when it was let go. The
+overhead camera watches for that, and a leaning object is never let go.
 """
 
 import math
@@ -26,6 +30,7 @@ from kinematics import (
     IKError,
     _fk_raw,
     gripper_gap_mm,
+    gripper_pct_for_gap,
     inverse_kinematics,
     lowest_gripper_z,
 )
@@ -33,14 +38,20 @@ from primitives import RAISED_ELBOW_DEG, RAISED_WRIST_DEG, ArmPrimitives, Motion
 
 FRONT_PITCH_DEG = -30.0  # flatter does not reach the mat
 FRONT_OPEN_PCT = 96.0
-PAST_CENTER_MM = 8.0  # the jaws' middle goes this far beyond the object's centre
-APPROACH_MM = 60.0  # and starts this far before it
-GRIP_SHARE, GRIP_Z_MM = 0.62, (56.0, 105.0)  # grip height: share of the object's height, within these
-FIN_CONTACT_MM = 10.0  # the fins hold it about this far below the grip height
-LIFT_MM, FIRST_LIFT_MM = 30.0, 5.0
+# How far the TCP, between the fin tips, may go beyond the object's centre.
+PAST_CENTER_MM = (8.0, 40.0)
+APPROACH_MM = 60.0  # it starts this far before the centre
+HOLD_SHARE = 0.62  # the fins hold the object at this share of its height
+SQUEEZE_MM = 10.0  # each soft fin gives way this much at most when the jaws close
+LIFT_MM = 30.0
+LIFT_CHECKS_MM = (5.0, 15.0, 30.0)  # the lift pauses here to check the grip and the lean
 MAX_LEAN_DEG = 8.0  # set down leaning more, it tips over instead of standing up
 SET_DOWN_MM = 3.0  # the arm sags less without a load, so it aims this much below the grip height
-MAX_HEIGHT_MM = 180.0  # the gripper camera sits 10 cm above the grip
+MAX_HEIGHT_MM = 180.0
+# The gripper camera and its bracket in the TCP frame (mm; -x is up in this grip), read off side
+# pictures with the bottle as scale: good to about 5 mm.
+_CAMERA_MM = np.array([(x, y, z) for x in (-105.0, -73.0) for y in (-20.0, 20.0) for z in (-90.0, -51.0)])
+CAMERA_GAP_MM = 8.0
 MIN_GAP_MM = 3.0  # between the open gripper and the object, on the way in and out
 MIN_LOW_MM = 10.0  # lowest point of the gripper above the mat
 OTHERS_GAP_MM = 12.0  # between the carried object and others on the mat
@@ -48,29 +59,56 @@ OTHERS_GAP_MM = 12.0  # between the carried object and others on the mat
 CARRY_DEG_S, CARRY_MM_S = 6.0, 15.0
 SLOW_SCALE = 1.5  # motion_duration_scale, at least
 FOLD_SPEED_DEG_S = 30.0
+SLOPE = math.tan(math.radians(-FRONT_PITCH_DEG))  # of the fins, up towards the palm
 
 
 @lru_cache(maxsize=1)
-def _gripper_points() -> tuple[np.ndarray, np.ndarray]:
-    """Points filling one jaw (fin and holder) and the body, which are given by their corners."""
+def _gripper_points() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Points filling one fin, its holder, the body and the camera, which are given by their corners."""
     rng = np.random.default_rng(0)
 
     def fill(corners: np.ndarray, n: int = 4000) -> np.ndarray:
         weights = rng.dirichlet((1.0, 1.0, 1.0), n)
         return np.vstack([corners, (corners[rng.integers(0, len(corners), (n, 3))] * weights[..., None]).sum(axis=1)])
 
-    return np.vstack([fill(_FIN_MM), fill(_FIN_HOLDER_MM)]), fill(_BODY_MM)
+    return fill(_FIN_MM), fill(_FIN_HOLDER_MM), fill(_BODY_MM), fill(_CAMERA_MM)
 
 
 def gap_to_object(joints: dict[str, float], gripper_pct: float, xy: np.ndarray, radius: float, height: float,
-                  signs: dict, dims: dict) -> float:
-    """Distance (mm) from the gripper to a standing cylinder; negative when they overlap."""
+                  signs: dict, dims: dict, fins: bool = True) -> float:
+    """Distance (mm) from the gripper to a standing cylinder; negative when they overlap.
+
+    The camera, whose place is known less well, counts as CAMERA_GAP_MM - MIN_GAP_MM closer.
+    `fins=False` leaves out the fins, which touch a held object.
+    """
     tip, _pitch, _joints, rot = _fk_raw(joints, signs, dims)
-    jaw, body = _gripper_points()
-    opened = jaw + (0.0, max(0.0, gripper_gap_mm(gripper_pct, dims) / 2.0), 0.0)
+    fin, holder, body, camera = _gripper_points()
+    jaw = np.vstack([fin, holder]) if fins else holder
+    jaw = jaw + (0.0, max(0.0, gripper_gap_mm(gripper_pct, dims) / 2.0), 0.0)
     aim = (*dims["aim_offset_mm"], 0.0)
-    points = np.vstack([opened, opened * _JAW_MIRROR, body]) @ rot.T + tip + aim
-    return float(np.maximum(np.hypot(*(points[:, :2] - xy).T) - radius, points[:, 2] - height).min())
+
+    def nearest(points: np.ndarray) -> float:
+        p = points @ rot.T + tip + aim
+        return float(np.maximum(np.hypot(*(p[:, :2] - xy).T) - radius, p[:, 2] - height).min())
+
+    return min(nearest(np.vstack([jaw, jaw * _JAW_MIRROR, body])), nearest(camera) - CAMERA_GAP_MM + MIN_GAP_MM)
+
+
+def _deepest(at_center: dict[str, float], outward: np.ndarray, xy: tuple[float, float], diameter: float,
+             height: float, signs: dict, dims: dict) -> float:
+    """How far beyond the object's centre the TCP can go before palm or camera touch the object.
+
+    `at_center` is the pose with the TCP on its centre at the hold height. Going deeper the
+    TCP also goes down, so that the fins, which slope up towards the palm, hold at that height.
+    """
+    closed = gripper_pct_for_gap(diameter - 2.0 * SQUEEZE_MM, dims)
+    for depth in np.arange(PAST_CENTER_MM[1], PAST_CENTER_MM[0] - 0.1, -1.0):
+        # Moving the object the other way is the same as moving the gripper.
+        spot, top = np.array(xy) - depth * outward, height + depth * SLOPE
+        if (gap_to_object(at_center, FRONT_OPEN_PCT, spot, diameter / 2.0, top, signs, dims) >= MIN_GAP_MM
+                and gap_to_object(at_center, closed, spot, diameter / 2.0, top, signs, dims, fins=False) >= 0.0):
+            return float(depth)
+    raise ValueError(f"the open gripper does not fit around it: it is {diameter:.0f} mm wide")
 
 
 def plan_front(xy: tuple[float, float], diameter: float, height: float, target: tuple[float, float],
@@ -85,7 +123,6 @@ def plan_front(xy: tuple[float, float], diameter: float, height: float, target: 
         raise ValueError(f"it is about {height:.0f} mm tall; the front grip is made for up to {MAX_HEIGHT_MM:.0f} mm")
     axis = np.array([dims["base_offset_mm"][i] + 1000.0 * URDF_CHAIN[0][1][i] for i in (0, 1)])
     aim = np.array(dims["aim_offset_mm"], dtype=float)
-    grip_z = min(max(GRIP_SHARE * height, GRIP_Z_MM[0]), GRIP_Z_MM[1])
 
     def polar(spot: tuple[float, float]) -> tuple[float, float]:
         out = np.subtract(spot, axis)
@@ -104,16 +141,20 @@ def plan_front(xy: tuple[float, float], diameter: float, height: float, target: 
                           f"({spot[0]:.0f}, {spot[1]:.0f}) mm") from exc
 
     (r0, a0), (r1, a1) = polar(xy), polar(target)
-    drive = np.linspace(-APPROACH_MM, PAST_CENTER_MM, 18)
+    hold_z = HOLD_SHARE * height
+    center = in_reach("pick spot", xy, lambda: [pose(r0, a0, 0.0, hold_z)])[0]
+    past = _deepest(center, np.array([math.cos(a0), math.sin(a0)]), xy, diameter, height, signs, dims)
+    grip_z = hold_z - past * SLOPE
+    drive = np.linspace(-APPROACH_MM, past, math.ceil((APPROACH_MM + past) / 4.0) + 1)
     rise = np.arange(0.0, LIFT_MM + 0.1, 5.0)
     drop = [*rise[::-1], -SET_DOWN_MM]
     approach = in_reach("pick spot", xy, lambda: [pose(r0, a0, d, grip_z) for d in drive])
-    lift = in_reach("pick spot", xy, lambda: [pose(r0, a0, PAST_CENTER_MM, grip_z + z) for z in rise])
+    lift = in_reach("pick spot", xy, lambda: [pose(r0, a0, past, grip_z + z) for z in rise])
     steps = max(2, math.ceil(max(abs(math.degrees(a1 - a0)) / 3.0, abs(r1 - r0) / 5.0)) + 1)
     way = [(r0 + (r1 - r0) * f, a0 + (a1 - a0) * f) for f in np.linspace(0.0, 1.0, steps)]
-    lower = in_reach("drop spot", target, lambda: [pose(r1, a1, PAST_CENTER_MM, grip_z + z) for z in drop])
+    lower = in_reach("drop spot", target, lambda: [pose(r1, a1, past, grip_z + z) for z in drop])
     leave = in_reach("drop spot", target, lambda: [pose(r1, a1, d, grip_z) for d in drive[::-1]])
-    carry = in_reach("drop spot", target, lambda: [pose(r, a, PAST_CENTER_MM, grip_z + LIFT_MM) for r, a in way])
+    carry = in_reach("drop spot", target, lambda: [pose(r, a, past, grip_z + LIFT_MM) for r, a in way])
 
     raised = {"shoulder_lift": home["shoulder_lift"], "elbow_flex": RAISED_ELBOW_DEG, "wrist_flex": RAISED_WRIST_DEG,
               "wrist_roll": 0.0}
@@ -136,7 +177,7 @@ def plan_front(xy: tuple[float, float], diameter: float, height: float, target: 
             raise ValueError(f"another object at ({o['xy'][0]:.0f}, {o['xy'][1]:.0f}) mm is in the way of a tall one")
     seconds = max(3.0, abs(math.degrees(a1 - a0)) / CARRY_DEG_S, abs(r1 - r0) / CARRY_MM_S)
     return {"before": before, "approach": approach, "lift": lift, "carry": carry, "lower": lower, "leave": leave,
-            "after": after, "carry_seconds": seconds, "grip_z": grip_z, "from": tuple(xy), "to": tuple(target)}
+            "after": after, "carry_seconds": seconds, "hold_z": hold_z, "past_center": past, "from": tuple(xy), "to": tuple(target)}
 
 
 def _go(arm: ArmPrimitives, targets: dict[str, float], seconds: float) -> None:
@@ -164,14 +205,13 @@ def carry_front(arm: ArmPrimitives, plan: dict, lean: Callable[[tuple, float, fl
     """
     dims = arm.dims
     arm.dims = {**dims, "motion_duration_scale": max(SLOW_SCALE, float(dims["motion_duration_scale"]))}
-    first = 1 + round(FIRST_LIFT_MM / 5.0)
     home = {j: v for j, v in arm.cfg["presets"]["Home"].items() if j != "gripper"}
 
     def check_upright(when: str, xy: tuple[float, float], lift: float) -> None:
         if lean is None or arm.dry_run:
             return
         time.sleep(0.8)  # let it stop swinging, and the camera catch up
-        deg = lean(xy, lift, plan["grip_z"] - FIN_CONTACT_MM)
+        deg = lean(xy, lift, plan["hold_z"])
         arm._record("lean_check", when=when, lean_deg=None if deg is None else round(deg, 1))
         if deg is None or deg > MAX_LEAN_DEG:
             how = "is not seen upright" if deg is None else f"leans {deg:.0f} deg"
@@ -187,7 +227,7 @@ def carry_front(arm: ArmPrimitives, plan: dict, lean: Callable[[tuple, float, fl
         _go(arm, home, 2.0)
 
     try:
-        arm._record("front_grip", grip_z=round(plan["grip_z"], 1), carry_seconds=round(plan["carry_seconds"], 1))
+        arm._record("front_grip", hold_z=round(plan["hold_z"], 1), past_center=plan["past_center"], carry_seconds=round(plan["carry_seconds"], 1))
         _go(arm, {**plan["before"], "gripper": FRONT_OPEN_PCT}, 2.0)
         _go(arm, plan["approach"][0], 3.0)
         arm._follow(plan["approach"])
@@ -195,14 +235,20 @@ def carry_front(arm: ArmPrimitives, plan: dict, lean: Callable[[tuple, float, fl
         if not _held(arm, "closed"):
             back_out(plan["approach"][::-1], plan["before"])
             raise RuntimeError("the gripper closed on nothing in front of the tall object; press Plan again to retry")
-        arm._follow(plan["lift"][:first], lifting=True)
-        if not _held(arm, "lifted"):
-            arm._follow(plan["lift"][:first][::-1])
-            back_out(plan["approach"][::-1], plan["before"])
-            raise RuntimeError("the tall object slipped in the grip while it was lifted, so it was put back; "
-                               "it may be too heavy")
-        check_upright("lifted", plan["from"], FIRST_LIFT_MM)
-        arm._follow(plan["lift"][first - 1:], lifting=True)
+        done = 0
+        for up in LIFT_CHECKS_MM:
+            step = round(up / 5.0)
+            arm._follow(plan["lift"][done:step + 1], lifting=True)
+            if not _held(arm, f"lifted {up:.0f} mm"):
+                if done:
+                    raise MotionAborted("the tall object slipped while it was lifted; the arm holds still, look at it "
+                                        "before moving on")
+                arm._follow(plan["lift"][:step + 1][::-1])
+                back_out(plan["approach"][::-1], plan["before"])
+                raise RuntimeError("the tall object did not come up with the grip, so it was left where it stands; "
+                                   "it may be too heavy")
+            check_upright(f"lifted {up:.0f} mm", plan["from"], up)
+            done = step
         arm._follow(plan["carry"], lifting=True, seconds=plan["carry_seconds"])
         if not _held(arm, "carried"):
             raise MotionAborted("the tall object slipped on the way; the arm holds still, look at it before moving on")
