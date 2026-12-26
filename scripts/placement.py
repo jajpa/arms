@@ -94,6 +94,13 @@ def find_objects(frame: np.ndarray, H: np.ndarray) -> list[dict]:
     return sorted(found, key=lambda o: -o["length"] * o["width"])
 
 
+def object_near(frame: np.ndarray, H: np.ndarray, spot: tuple[float, float], width: float | None) -> dict | None:
+    """The object closest to `spot`, within SEEN_NEAR_MM and about `width` wide when that is known."""
+    near = [o for o in find_objects(frame, H) if math.dist(o["xy"], spot) <= SEEN_NEAR_MM
+            and (width is None or WIDTH_MATCH[0] <= o["width"] / width <= WIDTH_MATCH[1])]
+    return min(near, key=lambda o: math.dist(o["xy"], spot), default=None)
+
+
 def unexplained_miss(seen: tuple[float, float], target: tuple[float, float], below_camera: np.ndarray) -> np.ndarray:
     """How far (mm, x and y) `seen` is from `target`, less what the object's height can explain."""
     miss = np.subtract(seen, target)

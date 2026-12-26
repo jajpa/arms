@@ -27,7 +27,7 @@ from kinematics import (  # noqa: E402
     load_signs,
     plan_approach,
 )
-from placement import SEARCH_MM, correct_placement, find_objects  # noqa: E402
+from placement import SEARCH_MM, correct_placement, find_objects, object_near  # noqa: E402
 from primitives import ArmPrimitives  # noqa: E402
 from test_vlm import make_synthetic_desk, strip_code_fences  # noqa: E402
 
@@ -472,6 +472,29 @@ def _run_monitored(arm: ArmPrimitives, step: dict, cam: dict | None) -> None:
     monitor_step(arm, step, arm.history[start:])
 
 
+def _stop_if_missed(arm: ArmPrimitives, step: dict, start: int, cam: dict | None) -> None:
+    """Raise RuntimeError when the pick recorded from history index `start` left its object behind.
+
+    The hold check can be wrong about a light object, so when it says the jaws are empty
+    the overhead camera decides: the object is still near the pick spot, or it is held.
+    """
+    checks = [e for e in arm.history[start:] if e["action"] == "hold_check"]
+    if not checks or checks[-1]["holding"]:
+        return
+    if cam is None:
+        arm.home(keep_gripper=True)
+        raise RuntimeError("the gripper seems empty and there is no camera to check; stopped at Home")
+    arm.observe()
+    geom = step.get("object")
+    spot = geom["center_mm"] if geom else step["xy_mm"]
+    left = object_near(cam["frame_provider"](), cam["H"], spot, geom["span_mm"] if geom else None)
+    arm.home(keep_gripper=True)
+    arm._record("missed_pick_check", spot=list(spot), still_there=left["xy"] if left else None)
+    if left is not None:
+        raise RuntimeError(f"the gripper missed the object: it is still at ({left['xy'][0]:.0f}, {left['xy'][1]:.0f}) mm. "
+                           "Press Plan again to retry")
+
+
 def execute_plan(
     compiled: dict,
     arm_url: str = "http://127.0.0.1:8765",
@@ -484,7 +507,8 @@ def execute_plan(
     `cam` enables edge-grasp pick steps: {"frame_provider": callable, "vlm_url": str,
     "H": 3x3 homography}. Without it, pick falls back to the center-point primitive.
     With `cam`, a placed object is looked at from above afterwards and moved again when it
-    missed its target (correct_placement).
+    missed its target (correct_placement). A pick that missed its object ends the plan with
+    RuntimeError, at Home, instead of going on to the drop spot.
     `cancel` aborts the sequence (MotionAborted) before its next move once set.
     """
     if compiled.get("has_clarify"):
@@ -497,7 +521,10 @@ def execute_plan(
 
     arm = ArmPrimitives(url=arm_url, dry_run=dry_run, cancel=cancel)
     for step in compiled["steps"]:
+        start = len(arm.history)
         _run_monitored(arm, step, cam)
+        if step["tool"] == "pick":
+            _stop_if_missed(arm, step, start, cam)
     # Always end at Home; the jaws stay as they are so a held object is not crushed.
     if not compiled["steps"] or compiled["steps"][-1]["tool"] != "home":
         arm.home(keep_gripper=True)
