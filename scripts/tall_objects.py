@@ -24,6 +24,7 @@ EDGE_NEAR_MM = 1.0
 RIM_DIAMETER_MM = (30.0, 110.0)  # as drawn on the mat, so larger than it is
 DIAMETER_MM = 22.0  # narrowest object looked for
 RIM_SEEN, BASE_SEEN, SIDE_SEEN = 0.85, 0.5, 0.4  # share of each outline that has to show as an edge
+CLEAR_RING, RING_APART_MM = 0.8, 8.0
 PAPER_SEEN = 0.8  # share of bare mat just outside the base; a longer object goes on there
 TALL_MM, MAX_HEIGHT_MM = 60.0, 200.0
 # While it is held the gripper may cover some of the rim, and only leans up to this are looked for.
@@ -62,7 +63,7 @@ def _stand(near_edge: np.ndarray, paper: np.ndarray, below: np.ndarray, cam_z: f
     """The base that a rim belongs to: its centre, diameter and height below the rim."""
     away = rim - below
     dist = float(np.hypot(*away))
-    best = None
+    fits: list[dict] = []
     for height in np.arange(TALL_MM, MAX_HEIGHT_MM + 1.0, 2.0):
         shrink = 1.0 - height / cam_z
         base, r = below + away * shrink, radius * shrink
@@ -85,13 +86,20 @@ def _stand(near_edge: np.ndarray, paper: np.ndarray, below: np.ndarray, cam_z: f
             line = (base + r * n) + np.linspace(0.05, 0.95, 40)[:, None] * ((rim + radius * n) - (base + r * n))
             sides.append(_seen(near_edge, line))
         seen = _seen(near_edge, arc)
-        if (seen >= BASE_SEEN and min(sides) >= SIDE_SEEN
+        if ((seen >= CLEAR_RING or (seen >= BASE_SEEN and min(sides) >= SIDE_SEEN))
                 and _seen(paper, np.vstack([_circle(base, r + d, angles) for d in (4.0, 7.0)])) >= PAPER_SEEN):
-            # Rings higher up on the object fit as well, so the lowest one is the base.
-            if best is None or height - best["height"] > 6.0 or seen >= best["seen"][0]:
-                best = {"xy": tuple(base.tolist()), "diameter": 2.0 * r, "height": float(height),
-                        "seen": (round(seen, 2), round(min(sides), 2))}
-    return best
+            fits.append({"xy": tuple(base.tolist()), "diameter": 2.0 * r, "height": float(height),
+                         "seen": (round(seen, 2), round(min(sides), 2))})
+    # Rings higher up on the object fit as well: the base is the lowest one that stands out.
+    clearest = [a for a in fits if all(a["seen"][0] >= b["seen"][0] for b in fits
+                                       if abs(a["height"] - b["height"]) <= RING_APART_MM)]
+    # Close to the point below the camera the sides are short and faint. The object shows
+    # there all the same, by two clear rings one below the other.
+    rings = [c for c in clearest if c["seen"][0] >= CLEAR_RING]
+    stacked = bool(rings) and rings[-1]["height"] - rings[0]["height"] > 2.0 * RING_APART_MM
+    if not stacked and not any(f["seen"][1] >= SIDE_SEEN for f in fits):
+        return None
+    return clearest[-1]
 
 
 def _view(frame: np.ndarray, H: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
