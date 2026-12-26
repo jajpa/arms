@@ -250,7 +250,9 @@ Open **http://127.0.0.1:8765**.
 - **Vision tab**: describe a pick, press **Plan**, then **Set drop spot** and click the
   picture to choose where the object goes. The outline shows the space it will take;
   spots outside the yellow area (`drop_area_mm`) or over a marker are refused, also
-  when the model chose them.
+  when the model chose them. Ask for the **left side**, **right side** or **middle** of the mat, as
+  seen in the overhead picture, and the plan takes an allowed spot there, clear of other objects. "Left of
+  the box" is not a side of the mat: then the model chooses the spot.
 - **Far objects**: up to about 26 cm out the gripper points down. Farther out it
   leans 30° or 40° outwards, which the plan shows as "leaning". It picks up and sets down
   with the same lean, so the object stays level. A long object out there has

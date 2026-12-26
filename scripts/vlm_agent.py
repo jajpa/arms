@@ -12,6 +12,8 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import cv2
@@ -42,6 +44,13 @@ TALL_MOVED_MM = 15.0  # a tall object found further than this from its place in 
 # froze, lost the motors and the arm sagged on restart, which would drop a held object.
 MIN_FREE_MEMORY_GB = 3.0
 UNKNOWN_DROP_MM = 75.0  # side of the square assumed for an object that could not be measured
+AREAS_Y_MM = {"left": (-math.inf, -25.0), "middle": (-25.0, 25.0), "right": (25.0, math.inf)}  # as the camera sees the mat
+_AREA_WORDS = {"left": "left", "middle": "middle|cent(?:er|re)", "right": "right"}
+_PUT = r"\b(?:put|place|move|drop|set|bring|carry|lay|slide|push)\b"
+_BY_OBJECT = r"\b(?:next to|beside|near|close to|between|behind|in front of|on top of)\b"
+AREA_STEP_MM = 5.0  # grid on which a free spot in a named part of the mat is looked for
+AREA_RETRY_MM = 20.0  # after a spot the arm cannot serve, the next one tried is at least this far from it (a try takes up to 1 s)
+NEIGHBOUR_GAP_MM = 30.0  # room for the opening jaws between a set-down object and the others
 
 
 def load_homography(width: int, height: int) -> tuple[np.ndarray, str]:
@@ -130,6 +139,15 @@ def _build_system_prompt(replay_names: list[str]) -> str:
     )
 
 
+def names_area(text: str, area: str) -> bool:
+    """Whether `text` asks to put something down in a part of the mat itself ("on the left side"),
+    not beside an object ("left of the box"). The model is not asked: it mixes these up."""
+    part = (rf"\b(?:{_AREA_WORDS[area]})(?:[ -](?:hand|side|corner|edge|part|half|cent(?:er|re)))*\s*"
+            r"(?:$|[.,;!?\"]|(?:and|then|please)\b|of (?:the |my )?(?:mat|table|desk|paper|workspace)\b)")
+    return any(re.search(part, said) and not re.search(_BY_OBJECT, said)
+               for said in re.split(_PUT, text.lower())[1:])
+
+
 def plan_from_image(
     img: np.ndarray,
     instruction: str,
@@ -184,6 +202,11 @@ def plan_from_image(
     if isinstance(parsed, dict) and "steps" not in parsed and "tool" in parsed:
         summary = parsed.get("question") or parsed.get("name") or parsed.get("tool", "")
         parsed = {"summary": str(summary), "targets": [], "steps": [parsed]}
+    areas = [a for a in AREAS_Y_MM if names_area(f"{instruction}. {followup or ''}", a)]
+    if len(areas) == 1 and isinstance(parsed, dict):
+        for step in parsed.get("steps") or []:
+            if step.get("tool") == "place":
+                step["area"] = areas[0]
 
     return {
         "plan": parsed,
@@ -248,6 +271,7 @@ def with_drop_point(plan: dict, point: list[float]) -> dict:
         place = {"tool": "place"}
         steps.insert(tools.index("pick") + 1, place)
     place.update(point=[float(v) for v in point], label="chosen drop spot")
+    place.pop("area", None)
     return {**plan, "steps": steps}
 
 
@@ -266,6 +290,36 @@ def _tall_on_mat(frame: np.ndarray, H: np.ndarray, point_mm: tuple[float, float]
     return tall, aimed, others
 
 
+def _clear_of(at: tuple[float, float], geom: dict | None, neighbours: list[dict]) -> bool:
+    """Whether an object set down at `at` leaves the opening jaws room next to every neighbour."""
+    center, (length, width), angle = drop_footprint(*at, geom)
+    grown = (center, (length + 2 * NEIGHBOUR_GAP_MM, width + 2 * NEIGHBOUR_GAP_MM), angle)
+    return all(cv2.rotatedRectangleIntersection(grown, (o["xy"], (o["length"], o["width"]), o["axis"]))[0]
+               == cv2.INTERSECT_NONE for o in neighbours)
+
+
+def _best_in_area(area: str, distance: float, drop_area: dict,
+                  free: Callable[[tuple[float, float]], bool],
+                  in_reach: Callable[[tuple[float, float]], bool]) -> tuple[float, float] | None:
+    """The best spot in a named part of the mat that is `free` and `in_reach`, the slow check.
+
+    Best is closest to the outer end of the left or right part, or halfway across for the
+    middle, at `distance` (x) from the arm.
+    """
+    low, high = AREAS_Y_MM[area]
+    (x0, x1), (y0, y1) = drop_area["x"], drop_area["y"]
+    wanted = (distance, {"left": y0, "middle": (y0 + y1) / 2.0, "right": y1}[area])
+    spots = [(float(x), float(y)) for x in np.arange(x0, x1 + 0.1, AREA_STEP_MM)
+             for y in np.arange(max(y0, low), min(y1, high) + 0.1, AREA_STEP_MM)]
+    tried: list[tuple[float, float]] = []
+    for spot in sorted(spots, key=lambda s: math.dist(s, wanted)):
+        if all(math.dist(spot, t) >= AREA_RETRY_MM for t in tried) and free(spot):
+            if in_reach(spot):
+                return spot
+            tried.append(spot)
+    return None
+
+
 def _round_geom(tall: dict) -> dict:
     return {"length_mm": tall["diameter"], "span_mm": tall["diameter"], "long_axis_deg": 0.0}
 
@@ -274,7 +328,9 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: n
     """Convert normalized VLM coordinates to table mm and pre-validate IK & replay names.
 
     With the camera `frame` the plan was made from, place targets are also checked against
-    the safe area and the mat's markers, using the picked object's measured outline.
+    the safe area and the mat's markers, using the picked object's measured outline. A place
+    step with an `area` (a part of the mat, AREAS_Y_MM) goes to the best spot there that
+    passes these checks and is clear of the other objects.
     """
     h, w = img_shape[:2]
     cfg = load_config()
@@ -304,11 +360,14 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: n
 
     picked = next((s for s in raw_steps if s.get("tool") == "pick"), None)
     tall, aimed, others = [], None, []
+    aim = (picked or {}).get("point")
+    aim = pixel_to_table_mm(H, *_norm_to_px(aim, w, h)) if isinstance(aim, list) and len(aim) == 2 else None
     if frame is not None:
-        aim = (picked or {}).get("point")
-        aim = pixel_to_table_mm(H, *_norm_to_px(aim, w, h)) if isinstance(aim, list) and len(aim) == 2 else None
         tall, aimed, others = _tall_on_mat(frame, H, aim)
     geom = _picked_footprint(plan, picked, frame, H) if frame is not None and picked and aimed is None else None
+    # Outline of the picked object, unless it was measured too far from where the plan aims.
+    measured = geom if geom is not None and aim is not None and _plausible(geom, *aim) else None
+    pick_at = measured["center_mm"] if measured is not None else aim
 
     def front_route(target: tuple[float, float]) -> dict:
         return plan_front(aimed["xy"], aimed["diameter"], aimed["height"], target, cfg["presets"]["Home"],
@@ -317,6 +376,70 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: n
     def approach(at: tuple[float, float], fin_z: str, measured: dict | None, min_tilt: float = 0.0) -> dict:
         return plan_approach(*at, float(dims[fin_z]), min_tilt_deg=min_tilt, limits=limits, signs=signs, dims=dims,
                              closing_axis_deg=_grip_across(measured)[1] if measured is not None else None)
+
+    def check_spot(at: tuple[float, float]) -> None:
+        """Raise ValueError when the mat or the camera rule out setting the picked object down at `at`."""
+        if aimed is not None:
+            check_drop_spot(*at, _round_geom(aimed), dims)
+            if not top_in_view(H, frame.shape, at, aimed):
+                raise ValueError(f"the camera could not see the top of the object at ({at[0]:.0f}, {at[1]:.0f}) "
+                                 "mm; choose a spot closer to the arm")
+        elif frame is not None:
+            check_drop_spot(*at, geom, dims)
+
+    def set_down(at: tuple[float, float], min_tilt: float) -> float:
+        """Lean of the gripper when it sets the picked object down at `at`; raises ValueError when it must not."""
+        check_spot(at)
+        if aimed is not None:
+            front_route(at)
+            return 0.0
+        return approach(at, "drop_z_mm", geom, min_tilt)["tilt_deg"]
+
+    def passes(check: Callable[[], object]) -> bool:
+        try:
+            check()
+        except ValueError:
+            return False
+        return True
+
+    def spot_in_area(area: str, distance: float) -> tuple[float, float]:
+        neighbours = []  # a tall object's route keeps clear of the others itself
+        if aimed is None:
+            found = sorted(find_objects(frame, H), key=lambda o: math.dist(o["xy"], pick_at))
+            neighbours = [o for i, o in enumerate(found) if i > 0 or math.dist(o["xy"], pick_at) > MAX_RECENTER_MM]
+
+        def carry_to(at: tuple[float, float]) -> None:
+            lean = set_down(at, 0.0)
+            if aimed is None:
+                pick_lean = approach(pick_at, "grasp_z_mm", measured, lean)["tilt_deg"]
+                if pick_lean > lean:
+                    set_down(at, pick_lean)
+
+        spot = _best_in_area(area, distance, dims["drop_area_mm"],
+                             lambda at: _clear_of(at, geom, neighbours) and passes(lambda: check_spot(at)),
+                             lambda at: passes(lambda: carry_to(at)))
+        if spot is None:
+            raise ValueError(f"there is no free spot for the object in the {area} part of the mat")
+        return spot
+
+    no_spot = None
+    tools = [s.get("tool") for s in raw_steps]
+    if aimed is not None and "place" in tools:  # the set-down opens the jaws itself; the model likes to add it again
+        i = tools.index("place") + 1
+        raw_steps[i:] = [s for s in raw_steps[i:] if s.get("tool") not in ("open_gripper", "close_gripper")]
+        tools = [s.get("tool") for s in raw_steps]
+    if frame is not None and pick_at is not None and tools.count("pick") == tools.count("place") == 1 \
+            and (aimed is not None or not tall):
+        i = tools.index("place")
+        place, point = raw_steps[i], raw_steps[i].get("point")
+        can_pick = partial(front_route, aimed["xy"]) if aimed is not None else partial(approach, pick_at, "grasp_z_mm", measured)
+        if place.get("area") in AREAS_Y_MM and isinstance(point, list) and len(point) == 2 and passes(can_pick):
+            try:
+                spot = spot_in_area(place["area"], pixel_to_table_mm(H, *_norm_to_px(point, w, h))[0])
+                u, v = pixel_to_table_mm(np.linalg.inv(H), *spot)
+                raw_steps[i] = {**place, "point": [u / w * 1000.0, v / h * 1000.0], "free_spot_in": place["area"]}
+            except ValueError as exc:
+                no_spot = str(exc)
 
     carry_tilt = 0.0  # lean of the last pick; its place keeps it
     for i, step in enumerate(raw_steps):
@@ -352,11 +475,9 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: n
                         cstep["footprint_mm"] = [[x_mm + aimed["diameter"] / 2.0 * math.cos(a),
                                                   y_mm + aimed["diameter"] / 2.0 * math.sin(a)]
                                                  for a in np.linspace(0.0, 2.0 * math.pi, 24, endpoint=False)]
-                        check_drop_spot(x_mm, y_mm, _round_geom(aimed), dims)
-                        if not top_in_view(H, frame.shape, (x_mm, y_mm), aimed):
-                            raise ValueError(f"the camera could not see the top of the object at ({x_mm:.0f}, {y_mm:.0f}) "
-                                             "mm; choose a spot closer to the arm")
-                        front_route((x_mm, y_mm))
+                        if no_spot:
+                            raise ValueError(no_spot)
+                        set_down((x_mm, y_mm), 0.0)
                 elif tall:
                     x_t, y_t = tall[0]["xy"]
                     raise ValueError(f"something tall stands at ({x_t:.0f}, {y_t:.0f}) mm, which the arm could knock "
@@ -364,27 +485,28 @@ def compile_plan(plan: dict, img_shape: tuple[int, ...], H: np.ndarray, frame: n
                 elif tool == "hover":
                     cstep["tilt_deg"] = approach((x_mm, y_mm), "grasp_z_mm", None)["tilt_deg"]
                 elif tool == "pick":
-                    at, measured = (x_mm, y_mm), None
-                    if step is picked and geom is not None and _plausible(geom, x_mm, y_mm):
-                        if max(c[0] for c in geom["corners_mm"]) > SEARCH_MM[1] - 1.0:
+                    at, outline = (x_mm, y_mm), None
+                    if step is picked and measured is not None:
+                        if max(c[0] for c in measured["corners_mm"]) > SEARCH_MM[1] - 1.0:
                             raise ValueError("the object reaches the far edge of the mat, where the camera cannot "
                                              "measure it; move it closer to the arm")
-                        cstep["object"] = geom  # measured already: run_regrasp need not look again
-                        at, measured = geom["center_mm"], geom
+                        cstep["object"] = measured  # measured already: run_regrasp need not look again
+                        at, outline = measured["center_mm"], measured
                     place = next((s for s in raw_steps[i + 1:] if s.get("tool") in ("pick", "place")), {})
                     needed = 0.0
                     if place.get("tool") == "place" and len(place.get("point") or []) == 2:
                         try:
                             needed = approach(pixel_to_table_mm(H, *_norm_to_px(place["point"], w, h)),
-                                              "drop_z_mm", measured)["tilt_deg"]
+                                              "drop_z_mm", outline)["tilt_deg"]
                         except IKError:
                             pass  # reported at the place step
-                    carry_tilt = cstep["tilt_deg"] = approach(at, "grasp_z_mm", measured, needed)["tilt_deg"]
+                    carry_tilt = cstep["tilt_deg"] = approach(at, "grasp_z_mm", outline, needed)["tilt_deg"]
                 elif tool == "place":
                     if frame is not None:
                         cstep["footprint_mm"] = cv2.boxPoints(drop_footprint(x_mm, y_mm, geom)).tolist()
-                        check_drop_spot(x_mm, y_mm, geom, dims)
-                    cstep["tilt_deg"] = approach((x_mm, y_mm), "drop_z_mm", geom, carry_tilt)["tilt_deg"]
+                    if no_spot:
+                        raise ValueError(no_spot)
+                    cstep["tilt_deg"] = set_down((x_mm, y_mm), carry_tilt)
             elif tool == "run_replay":
                 name = str(step.get("name") or "")
                 if name not in replay_names:

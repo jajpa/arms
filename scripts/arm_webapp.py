@@ -2346,6 +2346,7 @@ function renderPlan(d) {
     if (Array.isArray(st.px)) parts.push(`[${st.px[0]}, ${st.px[1]} px]`);
     if (st.tilt_deg) parts.push(`leaning ${st.tilt_deg}°`);
     if (st.tall) parts.push(`front grip, about ${Math.round(st.tall.height / 10)} cm tall`);
+    if (st.free_spot_in) parts.push(`free spot in the ${st.free_spot_in} part of the mat`);
     coords.textContent = parts.join("  ");
     row.appendChild(coords);
 
