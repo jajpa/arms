@@ -257,6 +257,14 @@ Open **http://127.0.0.1:8765**.
   to point away from the arm: one lying across it is refused, because one leaning fin would
   close far above the other. Moves that far out never run faster than normal speed. The whole
   object has to stay on the mat, 5 mm short of its far edge, or the camera cannot measure it.
+- **Tall objects** (Vision tab): a round object taller than about 6 cm, such as a bottle, is
+  gripped from the front instead of from above, as deep between the fins as it goes. The plan
+  shows "front grip" and needs a drop spot
+  near enough for the overhead camera to see its top (for a 16 cm bottle up to x = 245 mm).
+  Jaws and camera allow objects up to about 40 mm wide and 18 cm tall. If the object leans in the
+  grip, the arm holds it still and says so: press **Stop**, take hold of it, then open the gripper.
+  While something tall stands on the mat, other picks are refused.
+- **Memory**: live Vision runs do not start with less than 3 GB of memory free.
 - **Gripper camera** (Vision tab): tick **Live** for the view from the
   [gripper camera](#gripper-camera). Plans use the overhead camera.
 - **Side view** (Vision tab): tick **Live** for the Lenovo webcam beside the mat. It
